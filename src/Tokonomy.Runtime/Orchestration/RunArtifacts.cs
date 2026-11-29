@@ -12,6 +12,7 @@ public sealed record PlanFile
     public required string RunId { get; init; }
     public required string Task { get; init; }
     public required string Strategy { get; init; }
+    public string? Mode { get; init; }
     public required string BaseSha { get; init; }
     public required DateTimeOffset Created { get; init; }
     public required Contract Contract { get; init; }
@@ -38,10 +39,12 @@ public sealed class RunArtifacts
 
     public RunArtifacts(string configDirectory, string runId, IReadOnlyList<string>? secrets = null)
     {
-        Directory = Path.Combine(configDirectory, "runs", runId);
+        ConfigDirectory = Path.GetFullPath(configDirectory);
+        Directory = Path.Combine(ConfigDirectory, "runs", runId);
         _secrets = secrets ?? [];
     }
 
+    public string ConfigDirectory { get; }
     public string Directory { get; }
     public string PlanPath => Path.Combine(Directory, "plan.json");
     public string LogsDirectory => Path.Combine(Directory, "logs");

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Planning;
 
@@ -15,6 +16,9 @@ public sealed record ResumeRequest
 
     public RunState? RunState { get; init; }
     public string? RunStateError { get; init; }
+
+    /// <summary>Pending and answered decisions persisted in the ledger for this run.</summary>
+    public IReadOnlyList<PendingDecisionRecord> Decisions { get; init; } = [];
 }
 
 /// <summary>Per-unit history read from the ledger, so caps (retries, takeovers, interventions) survive a restart.</summary>
@@ -40,6 +44,9 @@ public sealed record RecoveryDecision
 
     /// <summary>Plan revisions that are in plan-state.json but missing from the ledger (re-recorded on resume).</summary>
     public IReadOnlyList<PlanRevision> RevisionsToRecord { get; init; } = [];
+
+    /// <summary>Answered decisions restored for this run so completed work is never repeated.</summary>
+    public IReadOnlyList<PendingDecisionRecord> AnsweredDecisions { get; init; } = [];
 }
 
 /// <summary>
@@ -137,6 +144,12 @@ public static partial class RunRecovery
             var known = progress.TryGetValue(id, out var p);
             if (!known || !state.Current.Units.Any(u => u.Id == id))
             {
+                if (id.StartsWith('F') && id.Length > 1 && id[1..].All(char.IsDigit))
+                {
+                    notes.Add($"bug-fix unit {id} was already committed on the run branch");
+                    continue;
+                }
+
                 problems.Add($"unit {id} is committed on the branch but is not part of the saved current plan");
                 continue;
             }
@@ -166,6 +179,10 @@ public static partial class RunRecovery
             {
                 progress[id] = UnitProgress.Pending;
                 notes.Add($"unit {id} was interrupted; it restarts from its last verified commit");
+            }
+            else if (p == UnitProgress.Blocked)
+            {
+                notes.Add($"unit {id} was previously skipped (blocked) and stays blocked");
             }
             else if (p == UnitProgress.Failed)
             {
@@ -207,10 +224,30 @@ public static partial class RunRecovery
             }
 
             run = checkpoint;
-            if (checkpoint.Phase is not (RunPhases.Idle or RunPhases.Finished))
+            if (checkpoint.Phase == RunPhases.AwaitingDecision)
+            {
+                if (string.IsNullOrWhiteSpace(checkpoint.PendingDecisionId))
+                {
+                    return Refuse("run-state.json says awaiting_decision but has no pending_decision_id");
+                }
+
+                var pending = request.Decisions.FirstOrDefault(d => d.Decision.Id == checkpoint.PendingDecisionId);
+                if (pending is null || pending.Answer is null)
+                {
+                    return Refuse($"run is waiting for decision '{checkpoint.PendingDecisionId}'; answer it first with tokonomy decide {checkpoint.PendingDecisionId} <option>");
+                }
+
+                notes.Add($"resuming after decision {pending.Decision.Id} ({pending.Decision.Type} -> {pending.Answer.OptionId})");
+            }
+            else if (checkpoint.Phase is not (RunPhases.Idle or RunPhases.Finished or RunPhases.ReviewFindings))
             {
                 notes.Add($"interrupted during {checkpoint.Phase}{(checkpoint.CurrentUnit is null ? "" : " of " + checkpoint.CurrentUnit)}: " +
                           "anything it changed after the unit's last commit is discarded (saved as a patch); a plan revision it completed is kept");
+            }
+
+            if (request.Decisions.FirstOrDefault(d => d.Answer is null && d.Decision.Id != checkpoint.PendingDecisionId) is { } unanswered)
+            {
+                return Refuse($"run has an unanswered decision '{unanswered.Decision.Id}'; answer it first with tokonomy decide {unanswered.Decision.Id} <option>");
             }
         }
         else
@@ -218,6 +255,11 @@ public static partial class RunRecovery
             if (completed.Count > 0 && LocksMayExist(attempts))
             {
                 return Refuse("run-state.json is missing and an architect takeover happened, so its locked regions cannot be restored");
+            }
+
+            if (request.Decisions.FirstOrDefault(d => d.Answer is null) is { } unanswered)
+            {
+                return Refuse($"run has an unanswered decision '{unanswered.Decision.Id}'; answer it first with tokonomy decide {unanswered.Decision.Id} <option>");
             }
 
             run = new RunState { RunId = runId, Phase = RunPhases.Idle };
@@ -254,6 +296,7 @@ public static partial class RunRecovery
             History = history,
             TestsCommitted = testsCommitted,
             RevisionsToRecord = missing,
+            AnsweredDecisions = request.Decisions.Where(d => d.Answer is not null).ToList(),
         };
 
         RecoveryDecision Refuse(string reason) => new() { Problems = [.. problems, reason], Notes = notes };

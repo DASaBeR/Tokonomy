@@ -1,12 +1,16 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Text.Json;
 using Spectre.Console;
 using Spectre.Console.Cli;
 using Tokonomy.Cli.Infrastructure;
 using Tokonomy.Core.Abstractions;
+using Tokonomy.Core.Config;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Supervision;
 using Tokonomy.Llm.Providers;
+using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Git;
 using Tokonomy.Runtime.Ledger;
 using Tokonomy.Runtime.Orchestration;
@@ -31,6 +35,26 @@ public sealed class RunSettings : CommonSettings
     [CommandOption("--keep-worktree")]
     [Description("Keep the run worktree on disk for inspection (the run branch is always kept).")]
     public bool KeepWorktree { get; init; }
+
+    [CommandOption("-m|--mode <MODE>")]
+    [Description("Execution mode override: solo, review, or supervise.")]
+    public string? Mode { get; init; }
+
+    [CommandOption("--extra-tests <POLICY>")]
+    [Description("Extra edge-case tests in supervise mode: every_unit, risky_units, or none.")]
+    public string? ExtraTests { get; init; }
+
+    [CommandOption("--reports-dir <DIR>")]
+    [Description("Directory where run reports are written (overrides policy.yaml).")]
+    public string? ReportsDir { get; init; }
+
+    [CommandOption("--on-unit-failure <POLICY>")]
+    [Description("Non-interactive failure policy override: stop or skip.")]
+    public string? OnUnitFailure { get; init; }
+
+    [CommandOption("--allow-escalation")]
+    [Description("Permit non-interactive escalation up to decisions.max_escalation_usd.")]
+    public bool AllowEscalation { get; init; }
 }
 
 public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Services services) : AsyncCommand<RunSettings>
@@ -57,6 +81,7 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             Id = newId,
             // The strategy that will actually run is the one in the saved plan; the source row's label can differ (a reused plan).
             Strategy = plan.Strategy,
+            Mode = plan.Mode,
             TaskId = source.TaskId,
             Repo = source.Repo,
             BaseSha = plan.BaseSha,
@@ -89,6 +114,15 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 return ($"Run '{runId}' failed on a verdict (a unit failed its gates or its escalation), not an interruption. Run the plan again with `tokonomy run --plan {runId} --again`.", null);
             case RunStatus.AbortedBudget when record.TotalUsd >= config.Policy.Budget.MaxUsdPerTask:
                 return ($"Run '{runId}' stopped at its budget (${record.TotalUsd:0.00} spent of budget.max_usd_per_task ${config.Policy.Budget.MaxUsdPerTask:0.00}). Raise the budget first if you want to resume it.", null);
+            case RunStatus.AwaitingDecision:
+                var pendingList = ledger.ListDecisions(runId, pendingOnly: true);
+                if (pendingList.Count > 0)
+                {
+                    var pending = pendingList[0];
+                    return ($"Run '{runId}' is waiting for decision '{pending.Decision.Id}' ({pending.Decision.Type}). Answer it with `tokonomy decide {pending.Decision.Id} <option>`.", null);
+                }
+
+                break;
         }
 
         var artifacts = new RunArtifacts(config.ConfigDirectory, runId);
@@ -119,7 +153,14 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             runError = ex.Message;
         }
 
-        return (null, new ResumeRequest { PlanState = planState, PlanStateError = planError, RunState = runState, RunStateError = runError });
+        return (null, new ResumeRequest
+        {
+            PlanState = planState,
+            PlanStateError = planError,
+            RunState = runState,
+            RunStateError = runError,
+            Decisions = ledger.ListDecisions(runId),
+        });
     }
 
     /// <summary>Executes a saved plan. Returns the exit code and the outcome (null when the run could not start).</summary>
@@ -139,8 +180,42 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             var (problem, request) = PrepareResume(config, ledger, resumeId);
             if (problem is not null)
             {
-                Output.Error(console, problem);
-                return (ExitCodes.Usage, null);
+                if (ledger.GetRun(resumeId)?.Status == RunStatus.AwaitingDecision)
+                {
+                    if (Ui.IsInteractive(console))
+                    {
+                        var audit = new DecisionAuditLog(config.ConfigDirectory, config.RepoRoot, runner);
+                        foreach (var pending in ledger.ListDecisions(resumeId, pendingOnly: true))
+                        {
+                            var ans = Ui.AskDecision(console, pending.Decision);
+                            if (ans is null)
+                            {
+                                Ui.Note(console, $"Decision '{pending.Decision.Id}' still pending. Answer with: tokonomy decide {pending.Decision.Id} <option>");
+                                return ((int)RunExitCode.StoppedNeedsInput, null);
+                            }
+
+                            ledger.RecordDecisionAnswer(ans);
+                            audit.RecordAnswered(pending.Decision, ans, "interactive-resume");
+                        }
+
+                        (problem, request) = PrepareResume(config, ledger, resumeId);
+                        if (problem is not null)
+                        {
+                            Output.Error(console, problem);
+                            return ((int)RunExitCode.StoppedNeedsInput, null);
+                        }
+                    }
+                    else
+                    {
+                        Output.Error(console, problem);
+                        return ((int)RunExitCode.StoppedNeedsInput, null);
+                    }
+                }
+                else
+                {
+                    Output.Error(console, problem);
+                    return (ExitCodes.Usage, null);
+                }
             }
 
             resume = request;
@@ -181,10 +256,67 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             policy.Isolation.KeepWorktree = true;
         }
 
+        if (!string.IsNullOrWhiteSpace(settings.OnUnitFailure))
+        {
+            var val = settings.OnUnitFailure.Trim().ToLowerInvariant();
+            if (val is not (DecisionsConfig.OnUnitFailureStop or DecisionsConfig.OnUnitFailureSkip))
+            {
+                Output.Error(console, $"--on-unit-failure must be 'stop' or 'skip' (got '{settings.OnUnitFailure}').");
+                return (ExitCodes.Usage, null);
+            }
+
+            policy.Decisions.OnUnitFailure = val;
+        }
+
+        if (settings.AllowEscalation)
+        {
+            policy.Decisions.AllowEscalation = true;
+        }
+
         var key = services.GetEnvironmentVariable(policy.Provider.ApiKeyEnv);
         var artifacts = new RunArtifacts(config.ConfigDirectory, runId, string.IsNullOrEmpty(key) ? [] : [key]);
         var plan = RunArtifacts.LoadPlan(artifacts.PlanPath);
-        var strategy = Strategy.Parse(plan.Strategy);
+
+        ExecutionMode? modeKind = null;
+        if (!string.IsNullOrWhiteSpace(settings.Mode))
+        {
+            if (!ExecutionModes.TryParse(settings.Mode, out var parsedMode))
+            {
+                Output.Error(console, $"--mode must be 'solo', 'review', or 'supervise' (got '{settings.Mode}').");
+                return (ExitCodes.Usage, null);
+            }
+
+            modeKind = parsedMode;
+        }
+        else if (!string.IsNullOrWhiteSpace(plan.Mode) && ExecutionModes.TryParse(plan.Mode, out var savedMode))
+        {
+            modeKind = savedMode;
+        }
+
+        ExtraTestsPolicy? extraTestsOverride = null;
+        if (!string.IsNullOrWhiteSpace(settings.ExtraTests))
+        {
+            if (!ExtraTestsPolicies.TryParse(settings.ExtraTests, out var parsedExtra))
+            {
+                Output.Error(console, $"--extra-tests must be 'every_unit', 'risky_units', or 'none' (got '{settings.ExtraTests}').");
+                return (ExitCodes.Usage, null);
+            }
+
+            extraTestsOverride = parsedExtra;
+        }
+
+        Strategy strategy;
+        if (modeKind is null && ExecutionModes.TryParse(plan.Strategy, out var stratAsMode))
+        {
+            modeKind = stratAsMode;
+            strategy = Strategy.Default;
+        }
+        else
+        {
+            strategy = modeKind is not null ? Strategy.Default : Strategy.Parse(plan.Strategy);
+        }
+
+        var mode = modeKind is { } mk ? Mode.For(mk) : null;
 
         // Snapshot of the prices this run is costed with, so its estimated figures can be reproduced after prices.yaml changes.
         var pricesFile = Path.Combine(config.ConfigDirectory, Tokonomy.Runtime.Config.TokonomyConfig.PricesFile);
@@ -193,21 +325,32 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             artifacts.WriteFile($"prices-{DateTimeOffset.UtcNow:yyyyMMdd'T'HHmmss'Z'}.yaml", File.ReadAllText(pricesFile));
         }
 
-        var executorName = policy.Executors.For(strategy.WorkerIsStrong);
+        var workerIsStrong = mode?.WorkerIsStrong ?? strategy.WorkerIsStrong;
+        var executorName = policy.Executors.For(workerIsStrong);
         var executor = config.Executors.Executors[executorName];
+        var strongExecutorName = policy.Executors.For(strongModelDoesTheWork: true);
+        config.Executors.Executors.TryGetValue(strongExecutorName, out var strongExecutor);
 
         if (!quietHeader)
         {
             Ui.Banner(console, $"run {runId}");
         }
 
-        Ui.Note(console, $"strategy {strategy.Id} ({strategy.Description}) · executor {executorName} · worker {(strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
+        if (mode is not null)
+        {
+            Ui.Note(console, $"mode {mode.DisplayName} ({mode.Id}) · executor {executorName} · worker {(mode.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
+        }
+        else
+        {
+            Ui.Note(console, $"strategy {strategy.Id} ({strategy.Description}) · executor {executorName} · worker {(strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
+        }
+
         if (plan.Readiness is { } readiness && readiness != Tokonomy.Core.Planning.PlanReadiness.Ready)
         {
             Output.Warn(console, $"This plan was {Ui.Readiness(readiness)} when it was made ({plan.Issues.Count(i => !i.StartsWith("(advice)", StringComparison.Ordinal))} issue(s)); the gates still decide every unit.");
         }
         IProvider? architect = null;
-        if (strategy.AllowEscalation)
+        if (mode is not null || strategy.AllowEscalation)
         {
             try
             {
@@ -215,11 +358,14 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             }
             catch (MissingApiKeyException ex)
             {
-                Output.Warn(console, $"{ex.Message} Takeover is disabled for this run.");
+                Output.Warn(console, $"{ex.Message} Takeover / review is disabled for this run.");
             }
         }
 
-        var orchestrator = new RunOrchestrator(runner, ledger, new Supervisor(), services.ExecutorFactory, architect: architect);
+        IDecisionGate decisionGate = Ui.IsInteractive(console)
+            ? new InteractiveDecisionGate(console)
+            : new PolicyDecisionGate(policy.Decisions);
+        var orchestrator = new RunOrchestrator(runner, ledger, new Supervisor(), services.ExecutorFactory, architect: architect, decisionGate: decisionGate);
         RunOutcome outcome;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         using var observer = new ConsoleObserver(console, plan.Contract);
@@ -234,12 +380,17 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 Policy = policy,
                 ExecutorName = executorName,
                 Executor = executor,
+                StrongExecutorName = strongExecutorName,
+                StrongExecutor = strongExecutor,
+                Mode = modeKind,
+                ExtraTests = extraTestsOverride,
+                ReportsDir = settings.ReportsDir,
                 Artifacts = artifacts,
-                WorkerModel = strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
-                UseGates = strategy.UseGates,
-                AllowEscalation = strategy.AllowEscalation,
-                AdaptiveSupervision = strategy.AdaptiveSupervision,
-                MaxAttempts = strategy.MaxAttempts,
+                WorkerModel = workerIsStrong ? policy.Models.Architect : policy.Models.Worker,
+                UseGates = mode is not null || strategy.UseGates,
+                AllowEscalation = mode is not null || strategy.AllowEscalation,
+                AdaptiveSupervision = mode is null && strategy.AdaptiveSupervision,
+                MaxAttempts = mode is not null ? null : strategy.MaxAttempts,
                 Prices = Services.LoadPrices(config),
                 UpstreamKey = key,
                 AlreadySpentUsd = record.TotalUsd,
@@ -250,14 +401,14 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         {
             ledger.FinishRun(runId, RunStatus.Error, DateTimeOffset.UtcNow);
             Output.Error(console, ex.Message);
-            return (ExitCodes.Failed, null);
+            return ((int)RunExitCode.Failed, null);
         }
 
         observer.Dispose();
         if (settings.Json)
         {
             Output.Json(console, outcome);
-            return (outcome.Status == RunStatus.Pass ? ExitCodes.Ok : ExitCodes.Failed, outcome);
+            return ((int)RunExitCodeMapper.FromStatus(outcome.Status), outcome);
         }
 
         var costSource = ledger.GetRun(runId)?.CostSource ?? CostSource.Metered;
@@ -269,6 +420,11 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         if (outcome.WorktreePath is not null)
         {
             Ui.Note(console, $"worktree kept at {outcome.WorktreePath}");
+        }
+
+        if (outcome.ReportSummaryPath is not null)
+        {
+            Ui.Note(console, $"report: {Path.GetRelativePath(config.RepoRoot, outcome.ReportSummaryPath)}");
         }
 
         if (outcome.Interventions > 0 || outcome.PlanRevision > 1)
@@ -293,6 +449,6 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 : $"Details: tokonomy report {runId}");
         }
 
-        return (outcome.Status == RunStatus.Pass ? ExitCodes.Ok : ExitCodes.Failed, outcome);
+        return ((int)RunExitCodeMapper.FromStatus(outcome.Status), outcome);
     }
 }

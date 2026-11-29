@@ -223,7 +223,7 @@ public sealed class OrchestratorTests : IDisposable
 
         var outcome = await Run(Strategy.SingleUnit("t"), policy, executor, Strategy.StrongWithGates);
 
-        Assert.Equal(RunStatus.Fail, outcome.Status);
-        Assert.Contains("no architect escalation", outcome.Error, StringComparison.Ordinal);
+        Assert.Equal(RunStatus.AwaitingDecision, outcome.Status);
+        Assert.Contains("needs a human decision", outcome.Error, StringComparison.Ordinal);
     }
 }

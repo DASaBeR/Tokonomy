@@ -194,7 +194,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
 
         var outcome = await Run(Strategy.SingleUnit("t"), policy, executor, Strategy.Supervised, architect);
 
-        Assert.Equal(RunStatus.Fail, outcome.Status);
+        Assert.Equal(RunStatus.AwaitingDecision, outcome.Status);
         Assert.Contains("needs a human decision", outcome.Error, StringComparison.Ordinal);
         Assert.Empty(architect.Requests);
     }

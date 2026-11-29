@@ -173,8 +173,31 @@ public static class SupervisorPrompt
         List(sb, "Review findings", input.ReviewFindings.Select(f => f.ToString()));
         List(sb, "Earlier interventions on this unit", input.PreviousInterventions);
 
+        var supervisorDiff = DiffChunker.FormatForSupervisor(input.Diff, MaxDiffChars);
+        if (supervisorDiff.Files.Count > 0)
+        {
+            sb.AppendLine($"# Changed files ({supervisorDiff.Files.Count})");
+            foreach (var file in supervisorDiff.Files)
+            {
+                var bin = file.IsBinary ? " [binary]" : "";
+                sb.AppendLine($"- {file.Path}: +{file.AddedLines} -{file.RemovedLines} ({file.Chars} chars){bin}");
+            }
+
+            sb.AppendLine();
+        }
+
         sb.AppendLine("# The worker's changes (diff against the start of this unit)");
-        sb.AppendLine(input.Diff.Length == 0 ? "(no changes)" : "```diff\n" + Head(input.Diff, MaxDiffChars).TrimEnd() + "\n```").AppendLine();
+        sb.AppendLine(input.Diff.Length == 0 ? "(no changes)" : "```diff\n" + supervisorDiff.Body.TrimEnd() + "\n```").AppendLine();
+        if (supervisorDiff.OmittedFiles.Count > 0)
+        {
+            sb.AppendLine($"# Files omitted or incomplete in diff body above (past {MaxDiffChars:N0}-char cap)");
+            foreach (var omitted in supervisorDiff.OmittedFiles)
+            {
+                sb.AppendLine($"- {omitted}");
+            }
+
+            sb.AppendLine();
+        }
         if (!string.IsNullOrWhiteSpace(input.FailureOutput))
         {
             sb.AppendLine("# Failure output from the checks");

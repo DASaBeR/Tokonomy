@@ -31,6 +31,11 @@ public sealed record ExecutorSession
     /// </summary>
     public ShellGrant ShellGrant { get; init; } = ShellGrant.None;
 
+    /// <summary>Dynamic per-unit grant resolver evaluated at attempt start when approvals happen per unit.</summary>
+    public Func<ShellGrant>? ShellGrantProvider { get; init; }
+
+    public ShellGrant EffectiveShellGrant => ShellGrantProvider?.Invoke() ?? ShellGrant;
+
     /// <summary>
     /// Paths inside the worktree the worker must not touch, evaluated at the start of every attempt (they change as
     /// prepare steps and gates run): links that lead outside the worktree, and git-ignored content.
@@ -107,7 +112,7 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
         };
 
         {
-            var grant = definition.Permissions.AllowAllCommands ? ShellGrant.AnyCommand : session.ShellGrant;
+            var grant = definition.Permissions.AllowAllCommands ? ShellGrant.AnyCommand : session.EffectiveShellGrant;
             AgySettingsFile? agy = null;
             var briefText = brief.Body;
             if (IsAgy(definition))

@@ -282,6 +282,32 @@ public static class ConfigLoader
             yield return new(Severity.Error, file, null, "review.max_change_requests_per_unit must be >= 0 and review.medium_risk_diff_lines positive.");
         }
 
+        if (r.MaxChunkChars <= 0 || r.MaxChunksPerReview <= 0)
+        {
+            yield return new(Severity.Error, file, null, "review.max_chunk_chars and review.max_chunks_per_review must be positive.");
+        }
+
+        var d = policy.Decisions;
+        if (d.OnUnitFailure is not (DecisionsConfig.OnUnitFailureStop or DecisionsConfig.OnUnitFailureSkip))
+        {
+            yield return new(Severity.Error, file, null, $"decisions.on_unit_failure '{d.OnUnitFailure}' must be 'stop' or 'skip'.");
+        }
+
+        if (d.MaxEscalationUsd < 0)
+        {
+            yield return new(Severity.Error, file, null, "decisions.max_escalation_usd must be >= 0.");
+        }
+
+        if (d.OnReviewFindings is not (DecisionsConfig.OnReviewFindingsDefer or DecisionsConfig.OnReviewFindingsIgnore))
+        {
+            yield return new(Severity.Error, file, null, $"decisions.on_review_findings '{d.OnReviewFindings}' must be 'defer' or 'ignore'.");
+        }
+
+        if (d.OnDirtyWorkspace != DecisionsConfig.OnDirtyAbort)
+        {
+            yield return new(Severity.Error, file, null, "decisions.on_dirty_workspace must be 'abort' in non-interactive runs.");
+        }
+
         var b = policy.Budget;
         if (b.MaxUsdPerTask <= 0)
         {
@@ -302,6 +328,47 @@ public static class ConfigLoader
         {
             yield return new(Severity.Error, file, null,
                 $"budget.on_architect_token_share must be {BudgetConfig.ShareWarn}, {BudgetConfig.ShareSkipArchitect} or {BudgetConfig.ShareStopRun} (got '{b.OnArchitectTokenShare}').");
+        }
+
+        if (!Tokonomy.Core.Model.ExecutionModes.TryParse(policy.DefaultMode, out _))
+        {
+            yield return new(Severity.Error, file, null, $"default_mode '{policy.DefaultMode}' must be 'solo', 'review', or 'supervise'.");
+        }
+
+        if (!Tokonomy.Core.Model.ExtraTestsPolicies.TryParse(policy.ExtraTests, out _))
+        {
+            yield return new(Severity.Error, file, null, $"extra_tests '{policy.ExtraTests}' must be 'every_unit', 'risky_units', or 'none'.");
+        }
+
+        if (policy.Reports.Dir is { } reportsDir)
+        {
+            if (string.IsNullOrWhiteSpace(reportsDir))
+            {
+                yield return new(Severity.Error, file, null, "reports.dir cannot be blank when set.");
+            }
+            else if (!HasValidPathSyntax(reportsDir))
+            {
+                yield return new(Severity.Error, file, null, $"reports.dir '{reportsDir}' is not a valid path.");
+            }
+        }
+    }
+
+    private static bool HasValidPathSyntax(string path)
+    {
+        var expanded = Environment.ExpandEnvironmentVariables(path.Trim());
+        if (expanded.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            _ = Path.GetFullPath(expanded);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
         }
     }
 

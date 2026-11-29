@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tokonomy.dev/schemas/tokonomy.report.v2.schema.json",
+  "title": "Tokonomy worker completion report v2 (DRAFT, design only, not used by any code yet)",
+  "description": "What a worker says about one attempt. It is a CLAIM, never trusted: Tokonomy reconciles it with the diff, the gate results and the criteria mapping. Proposals that touch the contract go to the supervisor; they never change the contract on their own.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "status"],
+  "properties": {
+    "schema": { "const": "tokonomy.report/v2" },
+    "status": { "enum": ["completed", "blocked", "needs_decision"] },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "kind"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["create", "modify", "delete", "rename"] },
+          "why": { "type": "string", "description": "Acceptance criterion id or a short reason." }
+        }
+      }
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "claim"],
+        "properties": {
+          "id": { "type": "string" },
+          "claim": { "enum": ["met", "partially_met", "not_met", "not_applicable"] },
+          "evidence": { "type": "string", "description": "A test name, a file and line, or a command result. A 'met' claim without evidence is flagged." }
+        }
+      }
+    },
+    "commands_run": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cmd", "exit"],
+        "properties": { "cmd": { "type": "string" }, "exit": { "type": "integer" } }
+      }
+    },
+    "deviations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary"],
+        "properties": {
+          "summary": { "type": "string" },
+          "reason": { "type": "string" },
+          "paths": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "maxItems": 5,
+      "description": "Better ideas the worker did not act on. Capped so a worker cannot flood the supervisor.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "touches"],
+        "properties": {
+          "summary": { "type": "string" },
+          "touches": { "enum": ["interface", "scope", "dependency", "architecture", "tests", "none"], "description": "'none' is only logged; anything else is routed by the decision rules." },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary"],
+        "properties": {
+          "summary": { "type": "string" },
+          "kind": { "enum": ["contradiction", "missing_prerequisite", "out_of_scope_change", "unit_too_large", "ambiguous_requirement", "other"] }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "blocked" } }, "required": ["status"] },
+      "then": { "required": ["blockers"], "properties": { "blockers": { "minItems": 1 } } }
+    },
+    {
+      "if": { "properties": { "status": { "const": "needs_decision" } }, "required": ["status"] },
+      "then": { "required": ["proposals"], "properties": { "proposals": { "minItems": 1 } } }
+    }
+  ]
+}

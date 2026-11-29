@@ -1,5 +1,6 @@
 using Tokonomy.Core.Abstractions;
 using Tokonomy.Core.Config;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Planning;
 using Tokonomy.Core.Supervision;
@@ -7,6 +8,7 @@ using Tokonomy.Core.Takeover;
 using Tokonomy.Llm.Architect;
 using Tokonomy.Llm.Providers;
 using Tokonomy.Llm.Proxy;
+using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Gates;
 using Tokonomy.Runtime.Gates.Isolation;
@@ -31,6 +33,24 @@ public sealed record RunRequest
 
     /// <summary>Model for takeovers. Defaults to <c>models.architect</c>.</summary>
     public string? ArchitectModel { get; init; }
+
+    /// <summary>Selected execution mode (<c>solo</c>, <c>review</c>, <c>supervise</c>). Null runs the legacy strategy path until P7.</summary>
+    public ExecutionMode? Mode { get; init; }
+
+    /// <summary>Override for <c>extra_tests</c> in <c>supervise</c> mode.</summary>
+    public ExtraTestsPolicy? ExtraTests { get; init; }
+
+    /// <summary>Optional report directory override from CLI flag.</summary>
+    public string? ReportsDir { get; init; }
+
+    /// <summary>Optional report directory from global config.</summary>
+    public string? GlobalReportsDir { get; init; }
+
+    /// <summary>Optional executor override used when the strong model implements units (Solo / escalation / bug fixes).</summary>
+    public string? StrongExecutorName { get; init; }
+
+    /// <summary>Definition paired with <see cref="StrongExecutorName"/> when it differs from <see cref="Executor"/>.</summary>
+    public ExecutorDefinition? StrongExecutor { get; init; }
 
     /// <summary>Gates in the loop (strategies 1b, 4). Without gates every finished attempt with changes is accepted.</summary>
     public bool UseGates { get; init; } = true;
@@ -71,13 +91,21 @@ public sealed record RunRequest
 public sealed record UnitOutcome(string UnitId, string Status, int Attempts, string Reason)
 {
     public const string Accepted = "accepted";
+    public const string Blocked = "blocked";
     public const string Failed = "failed";
     public const string Split = "split";
+    public const string AwaitingDecision = "awaiting_decision";
 
     public int Interventions { get; init; }
 
     /// <summary>The architectural review's verdict, when the unit was reviewed.</summary>
     public UnitReviewVerdict? Review { get; init; }
+
+    public string? BlockedBranch { get; init; }
+    public string? BlockedSha { get; init; }
+    public string? ReviewReport { get; init; }
+    public string? FailureReport { get; init; }
+    public string? ExtraTestsReport { get; init; }
 }
 
 public sealed record RunOutcome
@@ -98,6 +126,11 @@ public sealed record RunOutcome
 
     public int Interventions { get; init; }
     public int Lessons { get; init; }
+
+    public string? ReportDirectory { get; init; }
+    public string? ReportSummaryPath { get; init; }
+    public ReviewSummaryReport? ReviewSummary { get; init; }
+    public IReadOnlyList<BlockedUnitRef> BlockedUnits { get; init; } = [];
 }
 
 /// <summary>Progress callbacks for the CLI. All methods are optional.</summary>
@@ -128,6 +161,11 @@ public interface IRunObserver
 
     /// <summary>The architect reviewed a unit whose gates passed.</summary>
     void ReviewFinished(WorkUnit unit, UnitReview review, string why) { }
+
+    void ReviewCommentsRecorded(WorkUnit unit, ReviewCommentReport report, string? reportPath) { }
+    void ExtraTestsFinished(WorkUnit unit, ExtraTestsReport report, string? reportPath) { }
+    void UnitBlocked(WorkUnit unit, BlockedUnitRef blocked, string? reportPath) { }
+    void TakingOver(WorkUnit unit, decimal? estimatedUsd) { }
 }
 
 /// <summary>
@@ -141,10 +179,12 @@ public sealed partial class RunOrchestrator(
     Func<ExecutorSession, IExecutor>? executorFactory = null,
     IClock? clock = null,
     IProvider? architect = null,
-    IGateExecutionProvider? gateProvider = null)
+    IGateExecutionProvider? gateProvider = null,
+    IDecisionGate? decisionGate = null)
 {
     private readonly IClock _clock = clock ?? SystemClock.Instance;
     private readonly GitCli _git = new(runner);
+    private readonly IDecisionGate _decisionGate = decisionGate ?? new PausingDecisionGate();
 
     // A provider timeout must mean "architect unavailable" (and its fallback), never an exception that ends the run.
     private readonly IProvider? architect = Tokonomy.Runtime.Providers.GuardedProvider.Wrap(architect);
@@ -155,6 +195,7 @@ public sealed partial class RunOrchestrator(
     // Unit currently executing, so metered worker calls (reported on proxy threads) are attributed to it.
     private volatile string? _currentUnit;
     private volatile IRunObserver? _usageObserver;
+    private ShellGrant _currentShellGrant = ShellGrant.None;
 
     public async Task<RunOutcome> RunAsync(RunRequest request, IRunObserver? observer, CancellationToken ct)
     {
@@ -250,12 +291,24 @@ public sealed partial class RunOrchestrator(
                     .Select(g => string.Join(' ', g.Cmd))
                     .ToList(),
                 Restrictions = watch.Restrictions,
+                ShellGrantProvider = () => Volatile.Read(ref _currentShellGrant),
             };
             var executor = executorFactory?.Invoke(session) ?? new ConfigExecutor(request.ExecutorName, request.Executor, session, runner);
+            var strongExecutor = executorFactory is not null
+                ? executor
+                : request.StrongExecutor is not null && !string.IsNullOrWhiteSpace(request.StrongExecutorName)
+                    ? new ConfigExecutor(request.StrongExecutorName, request.StrongExecutor, session, runner)
+                    : executor;
+            var mode = request.Mode is { } rm ? Mode.For(rm) : null;
+            var reportsRoot = Tokonomy.Runtime.Config.ReportsLocation.Resolve(request.RepoRoot, request.ReportsDir, policy.Reports.Dir, request.GlobalReportsDir);
+            var reports = new RunReports(reportsRoot, request.RunId, policy.KeyVariables);
 
             RecoveryDecision? recovery = null;
-            if (request.Resume is { } resume)
+            if (request.Resume is { } rawResume)
             {
+                var resume = rawResume.Decisions.Count == 0
+                    ? rawResume with { Decisions = ledger.ListDecisions(request.RunId) }
+                    : rawResume;
                 recovery = RunRecovery.Reconcile(request.RunId, request.Contract, resume, await workspace.CommitsSinceAsync(request.BaseSha, ct),
                     ledger.ListAttempts(request.RunId), ledger.ListInterventions(request.RunId), ledger.ListPlanRevisions(request.RunId));
                 artifacts.Append("recovery", new { safe = recovery.Safe, recovery.Problems, recovery.Notes });
@@ -343,12 +396,17 @@ public sealed partial class RunOrchestrator(
                 Workspace = workspace,
                 Watch = watch,
                 Executor = executor,
+                StrongExecutor = strongExecutor,
+                Mode = mode,
+                Reports = reports,
                 Gates = gates,
                 Baseline = baseline,
                 Plan = plan,
                 Budget = budget,
                 Observer = observer,
                 AcceptanceDir = acceptanceDir,
+                Audit = new DecisionAuditLog(artifacts.ConfigDirectory, request.RepoRoot, runner),
+                DecisionSequence = ledger.ListDecisions(request.RunId).Count,
             };
             if (recovery is not null && !await RestoreAsync(context, recovery, ct))
             {
@@ -360,6 +418,7 @@ public sealed partial class RunOrchestrator(
             SavePlanState(context);
             SaveRunState(context, RunPhases.Idle);
 
+            var modeLoop = mode is not null ? new UnitStepLoop(this) : null;
             while (plan.NextPending() is { } next)
             {
                 // Spend that crossed the cap after the last attempt (a review, a takeover) must stop the run before the
@@ -375,7 +434,9 @@ public sealed partial class RunOrchestrator(
                 }
 
                 plan.MarkRunning(next.Id);
-                var outcome = await RunUnitAsync(context, next.Id, ct);
+                var outcome = mode is not null
+                    ? await modeLoop!.RunUnitAsync(context, mode, next.Id, ct)
+                    : await RunUnitAsync(context, next.Id, ct);
                 units.Add(outcome);
                 switch (outcome.Status)
                 {
@@ -385,11 +446,20 @@ public sealed partial class RunOrchestrator(
                         SavePlanState(context);
                         SaveRunState(context, RunPhases.Idle);
                         continue;
+                    case UnitOutcome.Blocked:
+                        plan.MarkBlocked(next.Id);
+                        SavePlanState(context);
+                        SaveRunState(context, RunPhases.Idle);
+                        continue;
                     case UnitOutcome.Split:
                         // The plan now holds the smaller units in its place; the loop picks them up.
                         SavePlanState(context);
                         SaveRunState(context, RunPhases.Idle);
                         continue;
+                    case UnitOutcome.AwaitingDecision:
+                        status = RunStatus.AwaitingDecision;
+                        error = outcome.Reason;
+                        return Finish();
                 }
 
                 plan.MarkFailed(next.Id);
@@ -400,6 +470,35 @@ public sealed partial class RunOrchestrator(
                 return Finish();
             }
 
+            if (mode is not null)
+            {
+                var dep = await HandleBlockedDependenciesAsync(context, units, ct);
+                if (dep.Paused)
+                {
+                    status = RunStatus.AwaitingDecision;
+                    error = dep.Error;
+                    return Finish();
+                }
+
+                if (dep.Stopped)
+                {
+                    status = RunStatus.Fail;
+                    error = dep.Error;
+                    return Finish();
+                }
+
+                if (mode.Kind == ExecutionMode.Review)
+                {
+                    var bugs = await HandleEndOfRunBugOfferAsync(context, units, ct);
+                    if (bugs.Paused)
+                    {
+                        status = RunStatus.AwaitingDecision;
+                        error = bugs.Error;
+                        return Finish();
+                    }
+                }
+            }
+
             if (plan.Remaining().Count > 0)
             {
                 status = RunStatus.Error;
@@ -407,9 +506,14 @@ public sealed partial class RunOrchestrator(
                 return Finish();
             }
 
-            status = RunStatus.Pass;
+            var hasBlocked = plan.Current.Units.Any(u => plan.ProgressOf(u.Id) == UnitProgress.Blocked);
+            status = hasBlocked ? RunStatus.PassWithBlocked : RunStatus.Pass;
             SaveRunState(context, RunPhases.Finished);
-            review = await FinalReviewAsync(request, plan.Current, workspace, units, budget, observer, ct);
+            if (!hasBlocked && mode is null)
+            {
+                review = await FinalReviewAsync(request, plan.Current, workspace, units, budget, observer, ct);
+            }
+
             return Finish();
         }
         catch (OperationCanceledException) when (budget.Exhausted && !ct.IsCancellationRequested)
@@ -459,7 +563,15 @@ public sealed partial class RunOrchestrator(
         {
             ledger.FinishRun(request.RunId, status, _clock.UtcNow);
             var head = workspace.HeadAsync(CancellationToken.None).GetAwaiter().GetResult();
-            artifacts.Append("finished", new { status, error, head, plan_revision = context?.Plan.Revision });
+            string? reportDir = null;
+            string? reportSummary = null;
+            if (context is not null)
+            {
+                (_, reportSummary) = WriteRunSummaryReport(context, status, head, units);
+                reportDir = context.Reports.RunDirectory;
+            }
+
+            artifacts.Append("finished", new { status, error, head, plan_revision = context?.Plan.Revision, report_dir = reportDir });
             return new RunOutcome
             {
                 Status = status,
@@ -473,6 +585,10 @@ public sealed partial class RunOrchestrator(
                 PlanRevision = context?.Plan.Revision ?? 1,
                 Interventions = context?.RunInterventions ?? 0,
                 Lessons = context?.Plan.Lessons.Count ?? 0,
+                ReportDirectory = reportDir,
+                ReportSummaryPath = reportSummary,
+                ReviewSummary = context?.ReviewSummary,
+                BlockedUnits = context?.BlockedBranches.ToList() ?? [],
             };
         }
     }
@@ -494,28 +610,104 @@ public sealed partial class RunOrchestrator(
         observer.Stage($"Final review: the architect ({model}) reads the combined diff");
         var diff = await workspace.DiffAsync(request.BaseSha, ct);
         var reviewed = units.Where(u => u.Status != UnitOutcome.Split).ToList();
-        var prompt = ReviewPrompt.Build(plan, diff.Patch, reviewed.Select(u => (u.UnitId, plan.Units.FirstOrDefault(c => c.Id == u.UnitId)?.Title ?? u.UnitId, u.Status, u.Attempts, u.Reason)).ToList());
+        var unitRows = reviewed.Select(u => (u.UnitId, plan.Units.FirstOrDefault(c => c.Id == u.UnitId)?.Title ?? u.UnitId, u.Status, u.Attempts, u.Reason)).ToList();
+        var unitId = units.Count > 0 ? units[^1].UnitId : "";
+        var chunkPlan = DiffChunker.Chunk(diff.Patch, policy.Review.MaxChunkChars);
+        var allPaths = chunkPlan.Files.Select(f => f.Path).ToList();
 
         FinalReview review;
-        try
+        if (chunkPlan.Chunks.Count > policy.Review.MaxChunksPerReview ||
+            (chunkPlan.Chunks.Count == 0 && chunkPlan.PreExcluded.Count > 0))
         {
-            var response = await CallArchitectAsync(request, units.Count > 0 ? units[^1].UnitId : "", CallPurposes.FinalReview, new ProviderRequest(model, ReviewPrompt.System, prompt), ct);
-            RecordArchitectCall(request, units.Count > 0 ? units[^1].UnitId : "", response, budget, CallPurposes.FinalReview);
-            request.Artifacts.WriteLog("final-review.reply.md", response.Text);
-            review = ReviewPrompt.Parse(response.Text, response.Model);
+            var reason = chunkPlan.Chunks.Count > policy.Review.MaxChunksPerReview
+                ? $"combined diff requires {chunkPlan.Chunks.Count} chunks (max_chunks_per_review is {policy.Review.MaxChunksPerReview})"
+                : "every changed file exceeded the single-chunk size ceiling";
+            review = new FinalReview(ReviewVerdict.Unavailable, $"{reason}; final review skipped", [], model, chunkPlan.UnreviewedAll(reason));
         }
-        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+        else if (chunkPlan.Chunks.Count <= 1 && chunkPlan.PreExcluded.Count == 0)
         {
-            review = new FinalReview(ReviewVerdict.Unavailable, $"the architect call failed: {ex.Message}", [], model);
+            var singleBudget = chunkPlan.Chunks.Count == 1
+                ? Math.Max(policy.Review.MaxChunkChars, chunkPlan.Chunks[0].Chars)
+                : ReviewPrompt.MaxDiffChars;
+            var prompt = ReviewPrompt.Build(plan, diff.Patch, unitRows, singleBudget);
+            try
+            {
+                var response = await CallArchitectAsync(request, unitId, CallPurposes.FinalReview, new ProviderRequest(model, ReviewPrompt.System, prompt), ct);
+                RecordArchitectCall(request, unitId, response, budget, CallPurposes.FinalReview);
+                request.Artifacts.WriteLog("final-review.reply.md", response.Text);
+                var cov = new ReviewCoverage(allPaths, [], chunkPlan.Chunks.Count, false);
+                review = ReviewPrompt.Parse(response.Text, response.Model) with { Coverage = cov };
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+            {
+                review = new FinalReview(ReviewVerdict.Unavailable, $"the architect call failed: {ex.Message}", [], model, chunkPlan.UnreviewedAll($"architect call failed: {ex.Message}"));
+            }
+        }
+        else
+        {
+            review = await FinalReviewChunkedAsync(request, plan, unitRows, unitId, model, chunkPlan, budget, ct);
         }
 
-        request.Artifacts.Append("review", new { verdict = review.Verdict.ToString(), review.Summary, review.Concerns, review.Model });
+        request.Artifacts.Append("review", new { verdict = review.Verdict.ToString(), review.Summary, review.Concerns, review.Model, coverage = review.Coverage });
+        ledger.RecordEvent(request.RunId, _clock.UtcNow, "review_coverage", System.Text.Json.JsonSerializer.Serialize(new
+        {
+            kind = "final_review",
+            verdict = review.Verdict.ToString(),
+            coverage = review.Coverage,
+        }, RunArtifacts.JsonOptions));
         if (review.Verdict != ReviewVerdict.Approve)
         {
             observer.Warning($"Final review: {review.Verdict}. {review.Summary}");
         }
 
         return review;
+    }
+
+    private async Task<FinalReview> FinalReviewChunkedAsync(
+        RunRequest request, Contract plan, List<(string UnitId, string Title, string Status, int Attempts, string Reason)> unitRows,
+        string unitId, string model, ChunkPlan chunkPlan, BudgetGuard budget, CancellationToken ct)
+    {
+        var chunkOutcomes = new List<FinalReviewChunkOutcome>(chunkPlan.Chunks.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var chunk in chunkPlan.Chunks)
+        {
+            if (budget.Exhausted)
+            {
+                return new FinalReview(ReviewVerdict.Unavailable, "budget exhausted", [], model, chunkPlan.BuildCoverage(seen, "budget exhausted"));
+            }
+
+            try
+            {
+                var prompt = ReviewPrompt.BuildChunk(plan, chunk, unitRows);
+                var response = await CallArchitectAsync(request, unitId, CallPurposes.FinalReview, new ProviderRequest(model, ReviewPrompt.System, prompt), ct);
+                RecordArchitectCall(request, unitId, response, budget, CallPurposes.FinalReview);
+                request.Artifacts.WriteLog($"final-review-c{chunk.Index}.reply.md", response.Text);
+                chunkOutcomes.Add(new FinalReviewChunkOutcome(chunk.Index, chunk.Files, ReviewPrompt.Parse(response.Text, response.Model)));
+                foreach (var f in chunk.Files)
+                {
+                    seen.Add(f);
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+            {
+                return new FinalReview(ReviewVerdict.Unavailable, $"the architect call failed: {ex.Message}", [], model,
+                    chunkPlan.BuildCoverage(seen, $"architect call failed: {ex.Message}"));
+            }
+        }
+
+        var coverage = chunkPlan.BuildCoverage(seen, "excluded before chunking");
+        try
+        {
+            var mergePrompt = ReviewPrompt.BuildMerge(plan, chunkOutcomes, unitRows, coverage);
+            var mergeResponse = await CallArchitectAsync(request, unitId, CallPurposes.FinalReview, new ProviderRequest(model, ReviewPrompt.System, mergePrompt), ct);
+            RecordArchitectCall(request, unitId, mergeResponse, budget, CallPurposes.FinalReview);
+            request.Artifacts.WriteLog("final-review.reply.md", mergeResponse.Text);
+            return ReviewPrompt.Parse(mergeResponse.Text, mergeResponse.Model) with { Coverage = coverage };
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+        {
+            return new FinalReview(ReviewVerdict.Unavailable, $"the architect merge call failed: {ex.Message}", [], model, coverage with { Truncated = true });
+        }
     }
 
     /// <summary>
@@ -549,6 +741,8 @@ public sealed partial class RunOrchestrator(
         var maxAttempts = request.MaxAttempts ?? int.MaxValue;
         string? feedback = null;
         var track = new UnitTrack();
+        var approvedProtectedPaths = new HashSet<string>(StringComparer.Ordinal);
+        var allowDeps = false;
 
         // A resumed unit keeps its history: attempt numbers continue, and takeover and intervention caps still hold.
         // Its retry window starts fresh, because the interrupted attempt was never judged.
@@ -561,12 +755,43 @@ public sealed partial class RunOrchestrator(
             track.InstructionCorrectionUsed = history.InstructionCorrectionUsed;
         }
 
+        var shellStep = await EnsureShellApprovalsAsync(ctx, unit, unitStart, ct);
+        if (shellStep.Paused)
+        {
+            return Done(UnitOutcome.AwaitingDecision, shellStep.Reason!);
+        }
+
+        if (shellStep.Stopped)
+        {
+            return Done(UnitOutcome.Failed, shellStep.Reason!);
+        }
+
+        Volatile.Write(ref _currentShellGrant, shellStep.Grant);
+
+        if (await TryResumeAnsweredHumanDecisionAsync(ctx, unit, state, track, unitStart, approvedProtectedPaths, ct) is { } resumed)
+        {
+            if (resumed.Failed)
+            {
+                return Done(UnitOutcome.Failed, resumed.Note);
+            }
+
+            if (resumed.Accepted)
+            {
+                return Done(UnitOutcome.Accepted, resumed.Note);
+            }
+
+            feedback = resumed.Feedback;
+            allowDeps |= resumed.AllowDeps;
+        }
+
         SaveRunState(ctx, RunPhases.Unit, unitId, unitStart);
         ctx.Observer.UnitStarted(unit);
         ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "running", state.Attempts, state.Takeovers);
         _currentUnit = unit.Id;
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, ctx.Budget.Token);
+        try
+        {
         while (true)
         {
             // The worker always gets the latest approved revision of its unit, never a stale copy.
@@ -658,7 +883,19 @@ public sealed partial class RunOrchestrator(
                 run = run with { Fault = new WorkerFault(WorkerFaultKind.WorkspaceViolation, gateViolation) };
             }
 
-            var decision = supervisor.Decide(state, run, gateResults, policy);
+            Decision EvaluateSupervisor()
+            {
+                var unapprovedProtected = policy.Escalation.ProtectedPaths
+                    .Where(g => !state.ChangedPaths.Any(p => Glob.IsMatch(g, p) && approvedProtectedPaths.Contains(p)))
+                    .ToList();
+                var effectivePolicy = ClonePolicyForDecision(policy, unapprovedProtected, allowDeps);
+                return supervisor.Decide(state, run, gateResults, effectivePolicy);
+            }
+
+            var rawDecision = EvaluateSupervisor();
+            var decision = rawDecision;
+            var humanGate = rawDecision.Kind == DecisionKind.Takeover &&
+                            rawDecision.Trigger is TakeoverTrigger.ProtectedPath or TakeoverTrigger.NewDependency;
             var signature = FailureSignature.Of(gateResults);
             var repeated = signature is not null && signature == track.LastFailure;
             track.LastFailure = signature;
@@ -685,7 +922,7 @@ public sealed partial class RunOrchestrator(
             var splitting = adaptive && decision.Kind == DecisionKind.Split && CanDecompose(ctx, unit);
             var takeover = call is null && !splitting && decision.CanTakeOver && request.AllowEscalation && architect is not null &&
                            state.Takeovers < policy.Escalation.MaxTakeoversPerUnit;
-            if (!takeover && call is null && !splitting)
+            if (!humanGate && !takeover && call is null && !splitting)
             {
                 decision = Constrain(decision, request, state, maxAttempts, architect is not null);
             }
@@ -728,6 +965,37 @@ public sealed partial class RunOrchestrator(
                 decision.Reason,
             });
 
+            if (humanGate)
+            {
+                var decisionType = rawDecision.Trigger == TakeoverTrigger.ProtectedPath ? DecisionType.ProtectedPath : DecisionType.NewDependency;
+                var loopStep = await HandleHumanDecisionInLoopAsync(ctx, unit, decisionType, rawDecision.Reason, diff, unitStart, approvedProtectedPaths, ct);
+                switch (loopStep.Action)
+                {
+                    case DecisionLoopAction.Paused:
+                        return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                    case DecisionLoopAction.Retry:
+                        feedback = loopStep.Feedback;
+                        continue;
+                    case DecisionLoopAction.Stop:
+                        return Done(UnitOutcome.Failed, loopStep.Note);
+                    case DecisionLoopAction.Approved:
+                        if (rawDecision.Trigger == TakeoverTrigger.NewDependency)
+                        {
+                            allowDeps = true;
+                        }
+
+                        decision = EvaluateSupervisor();
+                        takeover = call is null && !splitting && decision.CanTakeOver && request.AllowEscalation && architect is not null &&
+                                   state.Takeovers < policy.Escalation.MaxTakeoversPerUnit;
+                        if (!takeover && call is null && !splitting)
+                        {
+                            decision = Constrain(decision, request, state, maxAttempts, architect is not null);
+                        }
+
+                        break;
+                }
+            }
+
             if (splitting)
             {
                 if (await DecomposeAsync(ctx, unit, decision, diff, gateResults, unitStart, ct) is { } splitNote)
@@ -754,7 +1022,27 @@ public sealed partial class RunOrchestrator(
                     case StepKind.Replaced:
                         ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
                         return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, step.Note) { Interventions = track.Interventions };
-                    case StepKind.Human or StepKind.Failed:
+                    case StepKind.Human:
+                    {
+                        var loopStep = await HandleHumanDecisionInLoopAsync(ctx, unit, DecisionType.HumanReview, step.Note, diff, unitStart, approvedProtectedPaths, ct);
+                        switch (loopStep.Action)
+                        {
+                            case DecisionLoopAction.Paused:
+                                return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                            case DecisionLoopAction.Retry:
+                                feedback = loopStep.Feedback;
+                                state.RetryWindowStart = state.Attempts;
+                                track.LastFailure = null;
+                                continue;
+                            case DecisionLoopAction.Approved:
+                                break;
+                            default:
+                                return Done(UnitOutcome.Failed, loopStep.Note);
+                        }
+
+                        break;
+                    }
+                    case StepKind.Failed:
                         await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
                         return Done(UnitOutcome.Failed, step.Note);
                 }
@@ -813,7 +1101,26 @@ public sealed partial class RunOrchestrator(
                             case StepKind.Replaced:
                                 ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
                                 return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, verdict.Note) { Interventions = track.Interventions };
-                            case StepKind.Human or StepKind.Failed:
+                            case StepKind.Human:
+                            {
+                                var loopStep = await HandleHumanDecisionInLoopAsync(ctx, unit, DecisionType.HumanReview, verdict.Note, diff, unitStart, approvedProtectedPaths, ct);
+                                switch (loopStep.Action)
+                                {
+                                    case DecisionLoopAction.Paused:
+                                        return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                                    case DecisionLoopAction.Retry:
+                                        feedback = loopStep.Feedback;
+                                        state.RetryWindowStart = state.Attempts;
+                                        track.LastFailure = null;
+                                        continue;
+                                    case DecisionLoopAction.Approved:
+                                        await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
+                                        return Done(UnitOutcome.Accepted, loopStep.Note);
+                                    default:
+                                        return Done(UnitOutcome.Failed, loopStep.Note);
+                                }
+                            }
+                            case StepKind.Failed:
                                 await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
                                 return Done(UnitOutcome.Failed, verdict.Note);
                         }
@@ -830,6 +1137,11 @@ public sealed partial class RunOrchestrator(
                     await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
                     return Done(UnitOutcome.Failed, decision.Reason);
             }
+        }
+        }
+        finally
+        {
+            Volatile.Write(ref _currentShellGrant, ShellGrant.None);
         }
 
         UnitOutcome Done(string status, string reason)
@@ -953,7 +1265,7 @@ public sealed partial class RunOrchestrator(
         return (results, logs);
     }
 
-    private sealed record TakeoverResult(bool Success, string Note);
+    internal sealed record TakeoverResult(bool Success, string Note);
 
     /// <summary>
     /// The architect fixes the failing unit with search/replace edits (the worker's changes stay in place), the full gate
@@ -1433,7 +1745,7 @@ public sealed partial class RunOrchestrator(
     /// gets a fresh environment built from the worktree's current files and destroyed right after, so nothing one batch
     /// leaves behind (a background process, a planted file) can influence the next.
     /// </summary>
-    private sealed class GateSession(
+    internal sealed class GateSession(
         IGateExecutionProvider? provider, RunRequest request, RunWorkspace workspace, string? dependencies, List<CommandGate> commandGates, IRunObserver observer,
         AcceptanceFiles? acceptance = null, CommandGate? acceptanceGate = null)
     {
@@ -1543,6 +1855,38 @@ public sealed partial class RunOrchestrator(
             },
             () => budget.Exhausted);
     }
+
+    private static Policy ClonePolicyForDecision(Policy policy, List<string> unapprovedProtected, bool allowDeps) => new()
+    {
+        Models = policy.Models,
+        Executors = policy.Executors,
+        Provider = policy.Provider,
+        ArchitectProvider = policy.ArchitectProvider,
+        Prepare = policy.Prepare,
+        Gates = policy.Gates,
+        Acceptance = policy.Acceptance,
+        Planning = policy.Planning,
+        Supervision = policy.Supervision,
+        Review = policy.Review,
+        Budget = policy.Budget,
+        Isolation = policy.Isolation,
+        Decisions = policy.Decisions,
+        Reports = policy.Reports,
+        DefaultMode = policy.DefaultMode,
+        ExtraTests = policy.ExtraTests,
+        GateExecution = policy.GateExecution,
+        Escalation = new EscalationConfig
+        {
+            MaxRetriesPerUnit = policy.Escalation.MaxRetriesPerUnit,
+            MaxTakeoversPerUnit = policy.Escalation.MaxTakeoversPerUnit,
+            ProtectedPaths = unapprovedProtected,
+            MaxDiffLines = policy.Escalation.MaxDiffLines,
+            ReviewOnNewDependency = !allowDeps && policy.Escalation.ReviewOnNewDependency,
+            AllowedDependencies = policy.Escalation.AllowedDependencies,
+            WorkerTimeoutSeconds = policy.Escalation.WorkerTimeoutSeconds,
+            FinalReview = policy.Escalation.FinalReview,
+        },
+    };
 
     private sealed class NullObserver : IRunObserver;
 }

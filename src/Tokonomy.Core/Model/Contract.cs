@@ -29,9 +29,46 @@ public sealed record Contract
     /// <summary>Decisions the worker must not re-open (version 2).</summary>
     public IReadOnlyList<ArchitectureDecision> Decisions { get; init; } = [];
 
+    /// <summary>True when the blueprint has version 2 data.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsBlueprint => SchemaVersion >= BlueprintSchemaVersion;
+
+    /// <summary>Every requirement ID declared across the plan's analysis and units.</summary>
+    public IReadOnlySet<string> AllRequirementIds()
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in Analysis?.Requirements ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(r.Id))
+            {
+                ids.Add(r.Id.Trim());
+            }
+        }
+
+        foreach (var u in Units)
+        {
+            foreach (var req in u.Requirements)
+            {
+                if (!string.IsNullOrWhiteSpace(req))
+                {
+                    ids.Add(req.Trim());
+                }
+            }
+
+            foreach (var item in u.AcceptanceItems)
+            {
+                if (!string.IsNullOrWhiteSpace(item.Id))
+                {
+                    ids.Add(item.Id.Trim());
+                }
+            }
+        }
+
+        return ids;
+    }
 }
+
+public sealed record AcceptanceCriterion(string Id, string Text);
 
 public sealed record WorkUnit
 {
@@ -44,6 +81,9 @@ public sealed record WorkUnit
     public IReadOnlyList<string> Files { get; init; } = [];
 
     public IReadOnlyList<string> Acceptance { get; init; } = [];
+
+    /// <summary>Structured acceptance criteria with stable requirement IDs (R1, R2, ...).</summary>
+    public IReadOnlyList<AcceptanceCriterion> AcceptanceItems { get; init; } = [];
 
     /// <summary>
     /// Executable acceptance tests the architect wrote for this unit. They are placed in the worktree before the worker
@@ -89,6 +129,13 @@ public sealed record WorkUnit
 
     public UnitRisk Risk { get; init; } = UnitRisk.Low;
 
+    /// <summary>Domain risk tags from <see cref="RiskTags.Allowed"/> (security, money, data, concurrency, logic); empty when not risky.</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("risk_tags")]
+    public IReadOnlyList<string> RiskTags { get; init; } = [];
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRiskTags => RiskTags.Count > 0;
+
     public IReadOnlyList<string> SideEffects { get; init; } = [];
 
     /// <summary>Corrections the architect made to this unit's instructions during the run (newest last).</summary>
@@ -96,6 +143,9 @@ public sealed record WorkUnit
 
     /// <summary>Set on units created by splitting an oversized unit: the id of the unit they replace.</summary>
     public string? SplitFrom { get; init; }
+
+    /// <summary>Optional exact shell commands the planner expects the worker needs for this unit (each still requires approval).</summary>
+    public IReadOnlyList<string> ShellNeeds { get; init; } = [];
 
     /// <summary>Every path the unit plans to change: <see cref="Files"/>, <see cref="Create"/> and <see cref="Modify"/>.</summary>
     [System.Text.Json.Serialization.JsonIgnore]

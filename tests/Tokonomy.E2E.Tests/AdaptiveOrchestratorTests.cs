@@ -368,7 +368,7 @@ public sealed class AdaptiveOrchestratorTests : IDisposable
 
         var outcome = await Run(Plan(Feature()), PolicyWithGate(), executor, architect);
 
-        Assert.Equal(RunStatus.Fail, outcome.Status);
+        Assert.Equal(RunStatus.AwaitingDecision, outcome.Status);
         Assert.Contains("needs a human decision: Approve adding 'requests'?", outcome.Error, StringComparison.Ordinal);
         Assert.Equal(_repo.Head, outcome.HeadSha);
         Assert.Equal(1, _ledger.GetStats("run-1").HumanDecisions);
@@ -505,6 +505,95 @@ public sealed class AdaptiveOrchestratorTests : IDisposable
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Empty(architect.Requests);
+    }
+
+    [Fact]
+    public async Task Small_diff_review_makes_a_single_architect_call_and_records_coverage()
+    {
+        var executor = new FakeExecutor(Do(("app.txt", "feature v2\n")));
+        var architect = new FakeArchitect(Approve());
+
+        var outcome = await Run(Plan(Feature()), PolicyWithGate(ReviewConfig.Always), executor, architect);
+
+        Assert.Equal(RunStatus.Pass, outcome.Status);
+        var req = Assert.Single(architect.Requests);
+        Assert.DoesNotContain("... (diff truncated)", req.User, StringComparison.Ordinal);
+        var covPayload = ReadCoverageEvent("review_coverage", "unit_review");
+        Assert.Equal(1, covPayload.GetProperty("coverage").GetProperty("chunks").GetInt32());
+        Assert.False(covPayload.GetProperty("coverage").GetProperty("truncated").GetBoolean());
+        Assert.Empty(covPayload.GetProperty("coverage").GetProperty("unreviewed_files").EnumerateArray().ToList());
+    }
+
+    [Fact]
+    public async Task Large_diff_chunks_per_file_merges_without_diff_and_covers_every_file()
+    {
+        var files = new[] { ("a.txt", "app.txt"), ("src/P1.cs", new string('1', 600) + "\n"), ("src/P2.cs", new string('2', 600) + "\n"), ("src/P3.cs", new string('3', 600) + "\n") };
+        var policy = PolicyWithGate(ReviewConfig.Always);
+        policy.Review.MaxChunkChars = 900;
+        policy.Review.MaxChunksPerReview = 8;
+        var executor = new FakeExecutor(Do(("app.txt", "feature v2\n"), ("src/P1.cs", files[1].Item2), ("src/P2.cs", files[2].Item2), ("src/P3.cs", files[3].Item2)));
+        var architect = new FakeArchitect(Approve());
+
+        var outcome = await Run(Plan(Feature()), policy, executor, architect);
+
+        Assert.Equal(RunStatus.Pass, outcome.Status);
+        Assert.True(architect.Requests.Count >= 3); // chunk calls + 1 merge call
+        var chunkCalls = architect.Requests[..^1];
+        var mergeCall = architect.Requests[^1];
+        Assert.Contains("Per-chunk review results", mergeCall.User, StringComparison.Ordinal);
+        Assert.DoesNotContain("diff --git", mergeCall.User, StringComparison.Ordinal);
+        var seenChunks = string.Join("\n", chunkCalls.Select(c => c.User));
+        Assert.Contains("src/P1.cs", seenChunks, StringComparison.Ordinal);
+        Assert.Contains("src/P2.cs", seenChunks, StringComparison.Ordinal);
+        Assert.Contains("src/P3.cs", seenChunks, StringComparison.Ordinal);
+        var covPayload = ReadCoverageEvent("review_coverage", "unit_review");
+        Assert.False(covPayload.GetProperty("coverage").GetProperty("truncated").GetBoolean());
+        Assert.Contains("src/P3.cs", covPayload.GetProperty("coverage").GetProperty("reviewed_files").EnumerateArray().Select(e => e.GetString()));
+    }
+
+    [Fact]
+    public async Task Diff_over_chunk_ceiling_skips_partial_review_returns_split_recommended_and_lists_unreviewed_files()
+    {
+        var policy = PolicyWithGate(ReviewConfig.Always);
+        policy.Review.MaxChunkChars = 400;
+        policy.Review.MaxChunksPerReview = 1;
+        policy.Supervision.MaxSplitsPerRun = 0; // force fallback instead of decomposing
+        var executor = new FakeExecutor(Do(
+            ("app.txt", "feature v2\n"),
+            ("src/Big1.cs", string.Join("\n", Enumerable.Range(0, 30).Select(n => $"// big1 line {n}"))),
+            ("src/Big2.cs", string.Join("\n", Enumerable.Range(0, 30).Select(n => $"// big2 line {n}")))));
+        var architect = new FakeArchitect(Approve());
+
+        var outcome = await Run(Plan(Feature()), policy, executor, architect);
+
+        Assert.Equal(RunStatus.Pass, outcome.Status);
+        Assert.Empty(architect.Requests); // never partially reviews over-ceiling diffs
+        Assert.Equal(UnitReviewVerdict.SplitRecommended, _ledger.GetSummary("run-1")!.Reviews.Single().Verdict);
+        var covPayload = ReadCoverageEvent("review_coverage", "unit_review");
+        Assert.True(covPayload.GetProperty("coverage").GetProperty("truncated").GetBoolean());
+        var unreviewed = covPayload.GetProperty("coverage").GetProperty("unreviewed_files").EnumerateArray().Select(e => e.GetProperty("path").GetString()).ToList();
+        Assert.Contains("src/Big1.cs", unreviewed);
+        Assert.Contains("src/Big2.cs", unreviewed);
+    }
+
+    private JsonElement ReadCoverageEvent(string eventKind, string reviewKind)
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_config, "ledger.db")};Mode=ReadOnly;Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT payload_json FROM events WHERE run_id = 'run-1' AND kind = $k ORDER BY id DESC";
+        cmd.Parameters.AddWithValue("$k", eventKind);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            using var doc = JsonDocument.Parse(r.GetString(0));
+            if (doc.RootElement.TryGetProperty("kind", out var k) && k.GetString() == reviewKind)
+            {
+                return doc.RootElement.Clone();
+            }
+        }
+
+        throw new InvalidOperationException($"No {reviewKind} event found.");
     }
 
     /// <summary>An architect whose every call fails, like a provider outage.</summary>

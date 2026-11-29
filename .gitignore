@@ -11,3 +11,18 @@ TestResults/
 *.db-shm
 *.db-wal
 .tokonomy/runs/
+
+# Private strategy documents (not for the public repo)
+docs/strategic-product-and-architecture-evaluation.md
+docs/proposed-target-architecture.md
+docs/next-development-steps.md
+docs/modes-and-live-workspace-design.md
+docs/modes-and-live-workspace-implementation-plan.md
+docs/modes-and-live-workspace-progress.md
+docs/modes-and-live-workspace-report.md
+docs/P1-design-note.md
+docs/P2-design-note.md
+docs/P3-design-note.md
+
+# Local agent skills
+.agents/

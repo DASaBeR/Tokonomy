@@ -70,6 +70,8 @@ public static class TokonomyApp
                 proxy.AddCommand<ProxyTestCommand>("test").WithDescription("Check the proxy and each model or subscription you use through it.");
             });
             config.AddCommand<ReportCommand>("report").WithDescription("Show the cost and quality ledger.");
+            config.AddCommand<DecideCommand>("decide").WithDescription("List or answer pending human decisions for paused runs.")
+                .WithExample("decide", "--list");
             config.AddCommand<BenchCommand>("bench").WithDescription("Compare strategies on a taskset.")
                 .WithExample("bench", "tasks.yaml", "--strategies", "1,1b,2", "--repeat", "3");
         });

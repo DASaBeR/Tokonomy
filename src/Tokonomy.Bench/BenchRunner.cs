@@ -432,7 +432,7 @@ public sealed class BenchRunner(
             diffChars = patch.Length;
             foreach (var j in activeJudges)
             {
-                judgeResults.Add(await RunJudgeAsync(j, task, patch, maxJudgeUsd, ct));
+                judgeResults.Add(await RunJudgeAsync(j, task, patch, policy, maxJudgeUsd, ct));
             }
         }
 
@@ -448,42 +448,148 @@ public sealed class BenchRunner(
             judge_usd = judgeResults.Sum(r => r.Usd),
             judge_tokens = judgeResults.Sum(r => r.Tokens),
             judge_seconds = (int)(_clock.UtcNow - judgeStarted).TotalSeconds,
-            // Judges see at most ReviewPrompt.MaxDiffChars of the diff; a truncated view must be visible in the analysis.
             diff_chars = diffChars,
-            judge_diff_truncated = diffChars > Tokonomy.Llm.Architect.ReviewPrompt.MaxDiffChars,
-            judges = judgeResults.Select(r => new { name = r.Name, model = r.Model, verdict = r.Verdict, summary = r.Summary, concerns = r.Concerns, usd = r.Usd, tokens = r.Tokens, seconds = r.Seconds }),
+            judge_coverage = first?.Coverage is { } cov
+                ? new
+                {
+                    reviewed = cov.ReviewedFiles.Count,
+                    unreviewed = cov.UnreviewedFiles.Count,
+                    chunks = cov.Chunks,
+                    truncated = cov.Truncated,
+                    unreviewed_files = cov.UnreviewedFiles,
+                }
+                : null,
+            judges = judgeResults.Select(r => new
+            {
+                name = r.Name,
+                model = r.Model,
+                verdict = r.Verdict,
+                summary = r.Summary,
+                concerns = r.Concerns,
+                usd = r.Usd,
+                tokens = r.Tokens,
+                seconds = r.Seconds,
+                coverage = r.Coverage,
+            }),
         }));
         return judge ? _clock.UtcNow - judgeStarted : TimeSpan.Zero;
     }
 
-    private sealed record JudgeResult(string Name, string Model, string Verdict, string? Summary, IReadOnlyList<string> Concerns, decimal Usd, long Tokens, int Seconds);
+    private sealed record JudgeResult(string Name, string Model, string Verdict, string? Summary, IReadOnlyList<string> Concerns, decimal Usd, long Tokens, int Seconds, ReviewCoverage? Coverage = null);
 
     /// <summary>One judge's review. A failing judge yields "Unavailable"; it never loses the trial or stops the others.</summary>
-    private async Task<JudgeResult> RunJudgeAsync(BenchJudge j, BenchTask task, string patch, decimal? maxJudgeUsd, CancellationToken ct)
+    private async Task<JudgeResult> RunJudgeAsync(BenchJudge j, BenchTask task, string patch, Policy policy, decimal? maxJudgeUsd, CancellationToken ct)
     {
         var started = _clock.UtcNow;
         int Seconds() => (int)(_clock.UtcNow - started).TotalSeconds;
-        if (j.Metered && maxJudgeUsd is { } cap && _judgeSpent >= cap)
+        bool OverBudget() => j.Metered && maxJudgeUsd is { } cap && _judgeSpent >= cap;
+
+        var chunkPlan = Tokonomy.Llm.Architect.DiffChunker.Chunk(patch, policy.Review.MaxChunkChars);
+        var allPaths = chunkPlan.Files.Select(f => f.Path).ToList();
+
+        if (OverBudget())
         {
-            return new JudgeResult(j.Name, j.Model, "Unavailable", $"judge budget ${cap:0.00} reached", [], 0, 0, 0);
+            return new JudgeResult(j.Name, j.Model, "Unavailable", $"judge budget ${maxJudgeUsd:0.00} reached", [], 0, 0, 0,
+                chunkPlan.UnreviewedAll($"judge budget ${maxJudgeUsd:0.00} reached"));
+        }
+
+        if (chunkPlan.Chunks.Count > policy.Review.MaxChunksPerReview ||
+            (chunkPlan.Chunks.Count == 0 && chunkPlan.PreExcluded.Count > 0))
+        {
+            var reason = chunkPlan.Chunks.Count > policy.Review.MaxChunksPerReview
+                ? $"diff requires {chunkPlan.Chunks.Count} chunks (max_chunks_per_review is {policy.Review.MaxChunksPerReview})"
+                : "every changed file exceeded the single-chunk size ceiling";
+            return new JudgeResult(j.Name, j.Model, "Unavailable", $"{reason}; judge skipped", [], 0, 0, Seconds(), chunkPlan.UnreviewedAll(reason));
+        }
+
+        var singleContract = Strategy.SingleUnit(task.Prompt);
+        if (chunkPlan.Chunks.Count <= 1 && chunkPlan.PreExcluded.Count == 0)
+        {
+            try
+            {
+                var singleBudget = chunkPlan.Chunks.Count == 1
+                    ? Math.Max(policy.Review.MaxChunkChars, chunkPlan.Chunks[0].Chars)
+                    : Tokonomy.Llm.Architect.ReviewPrompt.MaxDiffChars;
+                var response = await j.Provider.CompleteAsync(new ProviderRequest(j.Model, JudgeSystem,
+                    Tokonomy.Llm.Architect.ReviewPrompt.Build(singleContract, patch, [], singleBudget)), ct);
+                var review = Tokonomy.Llm.Architect.ReviewPrompt.Parse(response.Text, response.Model);
+                var usd = response.Usd ?? 0;
+                if (j.Metered)
+                {
+                    _judgeSpent += usd;
+                }
+
+                var cov = new ReviewCoverage(allPaths, [], chunkPlan.Chunks.Count, false);
+                return new JudgeResult(j.Name, j.Model, review.Verdict.ToString(), review.Summary, review.Concerns, usd, response.InputTokens + response.OutputTokens, Seconds(), cov);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new JudgeResult(j.Name, j.Model, "Unavailable", ex.Message, [], 0, 0, Seconds(), chunkPlan.UnreviewedAll(ex.Message));
+            }
+        }
+
+        decimal totalUsd = 0;
+        long totalTokens = 0;
+        var chunkOutcomes = new List<Tokonomy.Llm.Architect.FinalReviewChunkOutcome>(chunkPlan.Chunks.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var chunk in chunkPlan.Chunks)
+        {
+            if (OverBudget())
+            {
+                return new JudgeResult(j.Name, j.Model, "Unavailable", $"judge budget ${maxJudgeUsd:0.00} reached", [], totalUsd, totalTokens, Seconds(),
+                    chunkPlan.BuildCoverage(seen, $"judge budget ${maxJudgeUsd:0.00} reached"));
+            }
+
+            try
+            {
+                var response = await j.Provider.CompleteAsync(new ProviderRequest(j.Model, JudgeSystem,
+                    Tokonomy.Llm.Architect.ReviewPrompt.BuildChunk(singleContract, chunk, [])), ct);
+                var usd = response.Usd ?? 0;
+                if (j.Metered)
+                {
+                    _judgeSpent += usd;
+                }
+
+                totalUsd += usd;
+                totalTokens += response.InputTokens + response.OutputTokens;
+                var parsed = Tokonomy.Llm.Architect.ReviewPrompt.Parse(response.Text, response.Model);
+                chunkOutcomes.Add(new Tokonomy.Llm.Architect.FinalReviewChunkOutcome(chunk.Index, chunk.Files, parsed));
+                foreach (var f in chunk.Files)
+                {
+                    seen.Add(f);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new JudgeResult(j.Name, j.Model, "Unavailable", ex.Message, [], totalUsd, totalTokens, Seconds(),
+                    chunkPlan.BuildCoverage(seen, ex.Message));
+            }
+        }
+
+        var coverage = chunkPlan.BuildCoverage(seen, "excluded before chunking");
+        if (OverBudget())
+        {
+            return new JudgeResult(j.Name, j.Model, "Unavailable", $"judge budget ${maxJudgeUsd:0.00} reached before merge", [], totalUsd, totalTokens, Seconds(), coverage with { Truncated = true });
         }
 
         try
         {
-            var response = await j.Provider.CompleteAsync(new ProviderRequest(j.Model, JudgeSystem,
-                Tokonomy.Llm.Architect.ReviewPrompt.Build(Strategy.SingleUnit(task.Prompt), patch, [])), ct);
-            var review = Tokonomy.Llm.Architect.ReviewPrompt.Parse(response.Text, response.Model);
-            var usd = response.Usd ?? 0;
+            var mergeResponse = await j.Provider.CompleteAsync(new ProviderRequest(j.Model, JudgeSystem,
+                Tokonomy.Llm.Architect.ReviewPrompt.BuildMerge(singleContract, chunkOutcomes, [], coverage)), ct);
+            var usd = mergeResponse.Usd ?? 0;
             if (j.Metered)
             {
                 _judgeSpent += usd;
             }
 
-            return new JudgeResult(j.Name, j.Model, review.Verdict.ToString(), review.Summary, review.Concerns, usd, response.InputTokens + response.OutputTokens, Seconds());
+            totalUsd += usd;
+            totalTokens += mergeResponse.InputTokens + mergeResponse.OutputTokens;
+            var merged = Tokonomy.Llm.Architect.ReviewPrompt.Parse(mergeResponse.Text, mergeResponse.Model);
+            return new JudgeResult(j.Name, j.Model, merged.Verdict.ToString(), merged.Summary, merged.Concerns, totalUsd, totalTokens, Seconds(), coverage);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new JudgeResult(j.Name, j.Model, "Unavailable", ex.Message, [], 0, 0, Seconds());
+            return new JudgeResult(j.Name, j.Model, "Unavailable", ex.Message, [], totalUsd, totalTokens, Seconds(), coverage with { Truncated = true });
         }
     }
 

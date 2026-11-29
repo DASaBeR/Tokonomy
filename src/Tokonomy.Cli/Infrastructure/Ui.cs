@@ -285,7 +285,9 @@ internal static class Ui
     public static void RunSummary(IAnsiConsole console, RunOutcome outcome, string runId, bool costEstimated, TimeSpan elapsed)
     {
         var passed = outcome.Status == RunStatus.Pass;
-        var accepted = outcome.Units.Count(u => u.Status == "accepted");
+        var passWithBlocked = outcome.Status == RunStatus.PassWithBlocked;
+        var accepted = outcome.Units.Count(u => u.Status == UnitOutcome.Accepted);
+        var blocked = outcome.Units.Count(u => u.Status == UnitOutcome.Blocked);
 
         var table = new Table().Border(TableBorder.None).HideHeaders().AddColumn("").AddColumn("");
         foreach (var unit in outcome.Units)
@@ -293,6 +295,7 @@ internal static class Ui
             var mark = unit.Status switch
             {
                 UnitOutcome.Accepted => "[green]✓[/]",
+                UnitOutcome.Blocked => "[yellow]⊘[/]",
                 UnitOutcome.Split => "[blue]↳[/]",
                 _ => "[red]✗[/]",
             };
@@ -300,11 +303,15 @@ internal static class Ui
             table.AddRow(mark, $"[bold]{Markup.Escape(unit.UnitId)}[/] [grey]{tries}; {Markup.Escape(unit.Reason)}[/]");
         }
 
+        var headline = passed
+            ? $"[bold green]Done.[/] {accepted} unit(s) built and verified."
+            : passWithBlocked
+                ? $"[bold yellow]Done with blocked unit(s).[/] {accepted} accepted · {blocked} blocked."
+                : $"[bold red]Stopped:[/] {Markup.Escape(outcome.Error ?? outcome.Status.ToString())}";
+
         var lines = new List<IRenderable>
         {
-            new Markup(passed
-                ? $"[bold green]Done.[/] {accepted} unit(s) built and verified."
-                : $"[bold red]Stopped:[/] {Markup.Escape(outcome.Error ?? outcome.Status.ToString())}"),
+            new Markup(headline),
         };
         if (outcome.Units.Count > 0)
         {
@@ -317,11 +324,13 @@ internal static class Ui
             lines.Add(new Markup($"[grey]Branch[/]  {Markup.Escape(outcome.Branch)}"));
         }
 
+        var header = passed ? " Result: PASS " : passWithBlocked ? " Result: PASS (BLOCKED UNITS) " : " Result: FAIL ";
+        var color = passed ? "green" : passWithBlocked ? "yellow" : "red";
         console.WriteLine();
         console.Write(new Panel(new Rows(lines))
         {
-            Header = new PanelHeader(passed ? " Result: PASS " : " Result: FAIL "),
-            BorderStyle = Style.Parse(passed ? "green" : "red"),
+            Header = new PanelHeader(header),
+            BorderStyle = Style.Parse(color),
             Border = BoxBorder.Rounded,
             Padding = new Padding(1, 0),
         });
@@ -331,6 +340,100 @@ internal static class Ui
     {
         var flat = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         return flat.Length <= max ? flat : flat[..(max - 1)] + "…";
+    }
+
+    /// <summary>Unified interactive prompt for any Pending Decision. Returns null when the user chooses to decide later.</summary>
+    public static Tokonomy.Core.Decisions.DecisionAnswer? AskDecision(IAnsiConsole console, Tokonomy.Core.Decisions.PendingDecision decision)
+    {
+        if (!IsInteractive(console))
+        {
+            return null;
+        }
+
+        DiscardPendingInput();
+        console.WriteLine();
+        var secBadge = Tokonomy.Core.Decisions.DecisionSecurity.IsSecuritySensitive(decision) ? " [red]security-sensitive[/]" : "";
+        console.MarkupLine($"[yellow]Decision required[/] [grey]({Markup.Escape(decision.Id)} · {Markup.Escape(decision.Type.ToString())})[/]{secBadge}");
+        console.MarkupLine(Markup.Escape(decision.Context));
+        console.WriteLine();
+
+        const string decideLaterId = "__decide_later__";
+        var choices = decision.Options.ToList();
+        choices.Add(new Tokonomy.Core.Decisions.DecisionOption(
+            decideLaterId,
+            "Decide later",
+            $"Pause the run cleanly; answer later with `tokonomy decide {decision.Id} <option>`"));
+
+        var picked = console.Prompt(new SelectionPrompt<Tokonomy.Core.Decisions.DecisionOption>()
+            .Title("Choose action:")
+            .AddChoices(choices)
+            .UseConverter(o =>
+            {
+                var cost = o.EstimatedUsd is { } usd ? $" [grey](~${usd:0.00##})[/]" : "";
+                return $"[bold]{Markup.Escape(o.Label)}[/]{cost} [grey]- {Markup.Escape(o.Consequence)}[/]";
+            }));
+
+        if (picked.Id == decideLaterId)
+        {
+            return null;
+        }
+
+        string? detail = null;
+        if (decision.Type == Tokonomy.Core.Decisions.DecisionType.ReviewFindings &&
+            string.Equals(picked.Id, "pick", StringComparison.OrdinalIgnoreCase) &&
+            decision.Metadata is { } meta &&
+            meta.TryGetValue("bugs", out var bugsJson))
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(bugsJson);
+                var bugIds = doc.RootElement.EnumerateArray()
+                    .Select(e => e.TryGetProperty("id", out var idEl) ? idEl.GetString() : null)
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Cast<string>()
+                    .ToList();
+                if (bugIds.Count > 0)
+                {
+                    var selected = console.Prompt(new MultiSelectionPrompt<string>()
+                        .Title("Select bug IDs to fix:")
+                        .AddChoices(bugIds));
+                    detail = string.Join(",", selected);
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+            }
+        }
+
+        return new Tokonomy.Core.Decisions.DecisionAnswer(
+            decision.Id,
+            picked.Id,
+            new Tokonomy.Core.Decisions.DecisionSource(Tokonomy.Core.Decisions.DecisionSourceKind.Interactive, "console"),
+            Detail: detail,
+            DateTimeOffset.UtcNow);
+    }
+
+    public static ExecutionMode AskMode(IAnsiConsole console, ExecutionMode defaultMode)
+    {
+        if (!IsInteractive(console))
+        {
+            return defaultMode;
+        }
+
+        DiscardPendingInput();
+        var modes = new[] { ExecutionMode.Review, ExecutionMode.Supervise, ExecutionMode.Solo }
+            .OrderByDescending(m => m == defaultMode)
+            .ToArray();
+        return console.Prompt(new SelectionPrompt<ExecutionMode>()
+            .Title("Choose execution mode:")
+            .AddChoices(modes)
+            .UseConverter(m => m switch
+            {
+                ExecutionMode.Solo => "Solo — strong model builds every unit (gates, retries, no review)",
+                ExecutionMode.Review => "Delegate + Review — cheap worker builds, strong model comments after gates",
+                ExecutionMode.Supervise => "Delegate + Supervise — cheap worker + blocking review + extra tests + takeover",
+                _ => m.ToString(),
+            }));
     }
 }
 

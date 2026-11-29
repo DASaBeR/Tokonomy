@@ -16,6 +16,27 @@ public static class ExitCodes
     public const int NotImplemented = 64;
 }
 
+/// <summary>Process exit codes returned by <c>run</c> and <c>build</c> executions.</summary>
+public enum RunExitCode
+{
+    Completed = 0,
+    Failed = 1,
+    CompletedWithBlocked = 2,
+    StoppedNeedsInput = 3,
+}
+
+/// <summary>Maps a <see cref="Tokonomy.Core.Model.RunStatus"/> to its <see cref="RunExitCode"/>.</summary>
+public static class RunExitCodeMapper
+{
+    public static RunExitCode FromStatus(Tokonomy.Core.Model.RunStatus status) => status switch
+    {
+        Tokonomy.Core.Model.RunStatus.Pass => RunExitCode.Completed,
+        Tokonomy.Core.Model.RunStatus.PassWithBlocked => RunExitCode.CompletedWithBlocked,
+        Tokonomy.Core.Model.RunStatus.AwaitingDecision => RunExitCode.StoppedNeedsInput,
+        _ => RunExitCode.Failed,
+    };
+}
+
 /// <summary>Options shared by every command.</summary>
 public class CommonSettings : CommandSettings
 {

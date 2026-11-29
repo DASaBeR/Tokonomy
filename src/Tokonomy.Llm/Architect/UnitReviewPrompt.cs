@@ -21,6 +21,9 @@ public sealed record UnitReviewInput
 /// <summary>The review plus the plan updates and lessons the reviewer proposed (applied only after validation).</summary>
 public sealed record UnitReviewReply(UnitReview Review, IReadOnlyList<PlanOperation> PlanUpdates, IReadOnlyList<PlanOperation> Lessons);
 
+/// <summary>Result of reviewing one chunk during a multi-chunk unit review.</summary>
+public sealed record UnitReviewChunkOutcome(int ChunkIndex, IReadOnlyList<string> Files, UnitReview Review);
+
 /// <summary>
 /// Architectural review of one unit whose gates passed. The architect checks what gates cannot: the plan was followed,
 /// responsibilities and abstractions are right, nothing unrelated changed, no needless dependency or duplicated logic.
@@ -51,9 +54,66 @@ public static class UnitReviewPrompt
          "plan_updates": [], "lessons": []}
         """;
 
-    public static string Build(UnitReviewInput input)
+    public static string Build(UnitReviewInput input, int maxDiffChars = MaxDiffChars)
     {
         ArgumentNullException.ThrowIfNull(input);
+        var sb = BuildHeader(input);
+        sb.AppendLine().AppendLine("# Diff of this unit");
+        var shown = input.Diff.Length <= maxDiffChars ? input.Diff.TrimEnd() : input.Diff[..maxDiffChars] + "\n... (diff truncated)";
+        sb.AppendLine(input.Diff.Length == 0 ? "(empty)" : "```diff\n" + shown + "\n```");
+        return sb.ToString();
+    }
+
+    public static string BuildChunk(UnitReviewInput input, DiffChunk chunk)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(chunk);
+        var sb = BuildHeader(input);
+        sb.AppendLine();
+        sb.AppendLine($"# Chunk {chunk.Index} of {chunk.Total} ({string.Join(", ", chunk.Files)})");
+        sb.AppendLine("Note: this is one chunk of a larger unit diff. Report findings for the files in this chunk only; leave plan_updates and lessons empty until the final merge step.");
+        sb.AppendLine("```diff");
+        sb.AppendLine(chunk.Patch.TrimEnd());
+        sb.AppendLine("```");
+        return sb.ToString();
+    }
+
+    public static string BuildMerge(UnitReviewInput input, IReadOnlyList<UnitReviewChunkOutcome> chunkReviews, ReviewCoverage coverage)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(chunkReviews);
+        ArgumentNullException.ThrowIfNull(coverage);
+        var sb = BuildHeader(input);
+        sb.AppendLine();
+        sb.AppendLine($"# Per-chunk review results ({chunkReviews.Count} chunk(s), {coverage.ReviewedFiles.Count} file(s) reviewed)");
+        sb.AppendLine("Synthesize the per-chunk findings below into one final JSON review verdict for the whole unit (including any plan_updates and lessons). Do not re-request diffs.");
+        sb.AppendLine();
+        foreach (var chunk in chunkReviews)
+        {
+            var files = chunk.Files.Count > 0 ? string.Join(", ", chunk.Files) : "(raw)";
+            sb.AppendLine($"## Chunk {chunk.ChunkIndex} ({files}) -> {chunk.Review.Verdict}: {chunk.Review.Summary}");
+            foreach (var finding in chunk.Review.Findings)
+            {
+                sb.AppendLine($"- {finding}");
+            }
+
+            sb.AppendLine();
+        }
+
+        if (coverage.UnreviewedFiles.Count > 0)
+        {
+            sb.AppendLine("# Unreviewed files (not seen in any chunk)");
+            foreach (var missing in coverage.UnreviewedFiles)
+            {
+                sb.AppendLine($"- {missing.Path}: {missing.Reason}");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static StringBuilder BuildHeader(UnitReviewInput input)
+    {
         var sb = new StringBuilder();
         sb.AppendLine("# Overall task").AppendLine(input.Plan.Task.Trim()).AppendLine();
         if (input.Plan.Architecture is not null)
@@ -113,10 +173,7 @@ public static class UnitReviewPrompt
             }
         }
 
-        sb.AppendLine().AppendLine("# Diff of this unit");
-        var shown = input.Diff.Length <= MaxDiffChars ? input.Diff.TrimEnd() : input.Diff[..MaxDiffChars] + "\n... (diff truncated)";
-        sb.AppendLine(input.Diff.Length == 0 ? "(empty)" : "```diff\n" + shown + "\n```");
-        return sb.ToString();
+        return sb;
     }
 
     public static UnitReviewReply Parse(string text, string model, string unitId)
@@ -179,6 +236,124 @@ public static class UnitReviewPrompt
         public string? File { get; set; }
         public string? Description { get; set; }
         public string? Recommendation { get; set; }
+    }
+
+    public static readonly string CommentsSystem = """
+        You are the principal engineer reviewing one completed unit after all automated gates passed.
+        Write concise, actionable comments for future units and end-of-run triage. This review never blocks the unit.
+        Focus on real defects, risks, missing tests, or concrete improvements. Cite exact files and line numbers where
+        applicable, and include a requirement id (e.g. R1) when a comment maps to a plan requirement.
+
+        Respond with ONLY a JSON object:
+        {
+          "unit": "U1",
+          "comments": [
+            {
+              "severity": "bug|risk|improvement|missing_test",
+              "file": "src/x.cs",
+              "line": 42,
+              "text": "one or two sentences",
+              "confidence": "high|medium|low",
+              "requirement": "R1"
+            }
+          ]
+        }
+        """;
+
+    public static string BuildComments(UnitReviewInput input, int maxDiffChars = MaxDiffChars) =>
+        Build(input, maxDiffChars);
+
+    public static string BuildCommentsChunk(UnitReviewInput input, DiffChunk chunk) =>
+        BuildChunk(input, chunk);
+
+    public static string BuildCommentsMerge(UnitReviewInput input, IReadOnlyList<ReviewCommentReport> chunkReports, ReviewCoverage coverage)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(chunkReports);
+        ArgumentNullException.ThrowIfNull(coverage);
+        var sb = BuildHeader(input);
+        sb.AppendLine();
+        sb.AppendLine($"# Per-chunk comment review results ({chunkReports.Count} chunk(s), {coverage.ReviewedFiles.Count} file(s) reviewed)");
+        sb.AppendLine("Deduplicate and merge the per-chunk review comments below into one final JSON object matching {\"unit\":\"...\",\"comments\":[...]}.");
+        sb.AppendLine();
+        for (var i = 0; i < chunkReports.Count; i++)
+        {
+            var r = chunkReports[i];
+            sb.AppendLine($"## Chunk {i + 1}");
+            foreach (var c in r.Comments)
+            {
+                var loc = c.Line is { } ln ? $"{c.File}:{ln}" : c.File;
+                sb.AppendLine($"- [{c.Severity}/{c.Confidence}] {loc}: {c.Text}");
+            }
+
+            sb.AppendLine();
+        }
+
+        if (coverage.UnreviewedFiles.Count > 0)
+        {
+            sb.AppendLine("# Unreviewed files (not seen in any chunk)");
+            foreach (var missing in coverage.UnreviewedFiles)
+            {
+                sb.AppendLine($"- {missing.Path}: {missing.Reason}");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    public static ReviewCommentReport ParseComments(string text, string unitId, string model = "")
+    {
+        var dto = PlanJson.Deserialize<CommentsDto>(PlanJson.ExtractJson(text ?? ""));
+        if (dto is null)
+        {
+            return new ReviewCommentReport(unitId, [], model, Unavailable: true, UnavailableReason: "the review comments reply was not valid JSON");
+        }
+
+        var unit = string.IsNullOrWhiteSpace(dto.Unit) ? unitId : dto.Unit.Trim();
+        var comments = new List<ReviewComment>();
+        foreach (var c in dto.Comments ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(c.Text))
+            {
+                continue;
+            }
+
+            var severity = c.Severity?.Trim().ToLowerInvariant() switch
+            {
+                ReviewComment.SeverityBug => ReviewComment.SeverityBug,
+                ReviewComment.SeverityRisk => ReviewComment.SeverityRisk,
+                ReviewComment.SeverityMissingTest => ReviewComment.SeverityMissingTest,
+                _ => ReviewComment.SeverityImprovement,
+            };
+            var confidence = c.Confidence?.Trim().ToLowerInvariant() switch
+            {
+                ReviewComment.ConfidenceHigh => ReviewComment.ConfidenceHigh,
+                ReviewComment.ConfidenceLow => ReviewComment.ConfidenceLow,
+                _ => ReviewComment.ConfidenceMedium,
+            };
+            var file = string.IsNullOrWhiteSpace(c.File) ? "" : c.File.Trim();
+            var line = c.Line is > 0 ? c.Line : null;
+            var req = string.IsNullOrWhiteSpace(c.Requirement) ? null : c.Requirement.Trim();
+            comments.Add(new ReviewComment(severity, file, line, c.Text.Trim(), confidence, req));
+        }
+
+        return new ReviewCommentReport(unit, comments, model);
+    }
+
+    private sealed class CommentsDto
+    {
+        public string? Unit { get; set; }
+        public List<CommentDto>? Comments { get; set; }
+    }
+
+    private sealed class CommentDto
+    {
+        public string? Severity { get; set; }
+        public string? File { get; set; }
+        public int? Line { get; set; }
+        public string? Text { get; set; }
+        public string? Confidence { get; set; }
+        public string? Requirement { get; set; }
     }
 }
 

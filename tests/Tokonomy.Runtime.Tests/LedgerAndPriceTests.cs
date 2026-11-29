@@ -1,5 +1,8 @@
+using Microsoft.Data.Sqlite;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Llm.Providers;
+using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Ledger;
 
 namespace Tokonomy.Runtime.Tests;
@@ -21,7 +24,122 @@ public class SqliteLedgerTests
         using var tmp = new TempDir();
         using var ledger = new SqliteLedger(Path.Combine(tmp.Path, "ledger.db"));
 
-        Assert.Equal(4, ledger.SchemaVersion);
+        Assert.Equal(6, ledger.SchemaVersion);
+    }
+
+    [Fact]
+    public void Migrates_v4_database_with_existing_data_to_v5()
+    {
+        using var tmp = new TempDir();
+        var path = Path.Combine(tmp.Path, "ledger.db");
+        using (var conn = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE runs(id TEXT PRIMARY KEY, strategy TEXT NOT NULL, task_id TEXT NOT NULL, repo TEXT NOT NULL, base_sha TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, started TEXT NOT NULL, ended TEXT, cost_source TEXT NOT NULL DEFAULT 'Metered');
+                CREATE TABLE units(id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, takeovers INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id, id));
+                CREATE TABLE attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT NOT NULL, n INTEGER NOT NULL, executor TEXT NOT NULL, model TEXT, exit_code INTEGER, duration_ms INTEGER, diff_lines INTEGER, decision TEXT, reason TEXT);
+                CREATE TABLE gate_results(id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id INTEGER NOT NULL REFERENCES attempts(id), gate TEXT NOT NULL, status TEXT NOT NULL, baseline_passed INTEGER, new_failures_json TEXT NOT NULL DEFAULT '[]', output_path TEXT, duration_ms INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE llm_calls(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT, role TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, usd_micros INTEGER NOT NULL, source TEXT NOT NULL, purpose TEXT);
+                CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), ts TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+                CREATE TABLE bench_results(id INTEGER PRIMARY KEY AUTOINCREMENT, bench_id TEXT NOT NULL, task_id TEXT NOT NULL, strategy TEXT NOT NULL, repeat INTEGER NOT NULL, run_id TEXT NOT NULL, run_status TEXT NOT NULL, accepted INTEGER NOT NULL, usd_micros INTEGER NOT NULL, cost_source TEXT NOT NULL, duration_ms INTEGER NOT NULL, note TEXT);
+                CREATE TABLE plan_revisions(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), revision INTEGER NOT NULL, ts TEXT NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, trigger TEXT, changes_json TEXT NOT NULL, requires_approval INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE interventions(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT NOT NULL, ts TEXT NOT NULL, trigger TEXT NOT NULL, level INTEGER NOT NULL, root_cause TEXT, diagnosis TEXT, action TEXT, outcome TEXT NOT NULL, plan_revision INTEGER, evidence_json TEXT NOT NULL DEFAULT '[]', usd_micros INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE unit_reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT NOT NULL, ts TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT, why TEXT, findings_json TEXT NOT NULL DEFAULT '[]');
+                INSERT INTO runs(id, strategy, task_id, repo, base_sha, status, started, cost_source) VALUES('legacy-run', '4', 'old-task', '.', 'abc', 'Pass', '2026-11-01T10:00:00Z', 'Metered');
+                PRAGMA user_version = 4;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var ledger = new SqliteLedger(path);
+        Assert.Equal(6, ledger.SchemaVersion);
+        Assert.Equal("old-task", ledger.GetRun("legacy-run")!.TaskId);
+        Assert.Null(ledger.GetRun("legacy-run")!.Mode);
+
+        var dec = new PendingDecision(
+            "dec_legacy-run_1", "legacy-run", "U1", DecisionType.ProtectedPath, "touched x",
+            [new DecisionOption("approve", "Approve", "ok")], null, SecuritySensitive: true, DateTimeOffset.UtcNow);
+        ledger.RecordPendingDecision(dec);
+        Assert.Single(ledger.ListDecisions("legacy-run", pendingOnly: true));
+    }
+
+    [Fact]
+    public void Migrates_v5_database_with_existing_data_to_v6()
+    {
+        using var tmp = new TempDir();
+        var path = Path.Combine(tmp.Path, "ledger.db");
+        var migrations = (string[])typeof(SqliteLedger).GetField("Migrations", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        using (var conn = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = migrations[0] + migrations[1] + migrations[2] + migrations[3] + migrations[4] + """
+                INSERT INTO runs(id, strategy, task_id, repo, base_sha, status, started, cost_source)
+                VALUES('v5-run', '4', 'legacy-v5', '.', 'sha1', 'Pass', '2026-11-10T10:00:00Z', 'Metered');
+                INSERT INTO units(id, run_id, name, status, attempts, takeovers) VALUES('U1', 'v5-run', 'Old unit', 'accepted', 1, 0);
+                PRAGMA user_version = 5;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var ledger = new SqliteLedger(path);
+        Assert.Equal(6, ledger.SchemaVersion);
+        var oldRun = ledger.GetRun("v5-run")!;
+        Assert.Equal("4", oldRun.Strategy);
+        Assert.Null(oldRun.Mode);
+
+        ledger.StartRun(new RunRecord
+        {
+            Id = "v6-run",
+            Strategy = "review",
+            Mode = "review",
+            TaskId = "new-mode-task",
+            Repo = ".",
+            BaseSha = "sha2",
+            Status = RunStatus.PassWithBlocked,
+            Started = DateTimeOffset.UtcNow,
+        });
+        ledger.UpsertUnit("v6-run", "U1", "Accepted", "accepted", 1, 0);
+        ledger.UpsertUnit("v6-run", "U2", "Blocked", "blocked", 2, 0);
+        ledger.RecordLlmCall(new LlmCallRecord
+        {
+            RunId = "v6-run",
+            UnitId = "U2",
+            Role = LlmRole.Architect,
+            Model = "strong",
+            InputTokens = 100,
+            OutputTokens = 50,
+            Usd = 0.015m,
+            Purpose = CallPurposes.FailureReport,
+        });
+
+        var summary = ledger.GetSummary("v6-run")!;
+        Assert.Equal("review", summary.Run.Mode);
+        Assert.Equal(RunStatus.PassWithBlocked, summary.Run.Status);
+        Assert.Equal(1, summary.Stats.UnitsAccepted);
+        Assert.Equal(1, summary.Stats.UnitsBlocked);
+        Assert.Equal(0.015m, ledger.GetUnitSpend("v6-run", "U2"));
+    }
+
+    [Fact]
+    public void Decision_audit_log_records_local_identity_outside_shared_reports()
+    {
+        using var tmp = new TempDir();
+        var cfg = Path.Combine(tmp.Path, ".tokonomy");
+        var audit = new DecisionAuditLog(cfg);
+        var dec = new PendingDecision(
+            "dec_r1_1", "r1", "U1", DecisionType.ShellApproval, "cmd",
+            [new DecisionOption("approve", "Approve", "ok")], null, true, DateTimeOffset.UtcNow);
+        var ans = new DecisionAnswer(dec.Id, "approve", new DecisionSource(DecisionSourceKind.Cli, "decide"), null, DateTimeOffset.UtcNow);
+
+        audit.RecordCreated(dec);
+        audit.RecordAnswered(dec, ans, "cli");
+
+        var text = File.ReadAllText(Path.Combine(cfg, "audit", "decisions.jsonl"));
+        Assert.Contains(Environment.UserName, text, StringComparison.Ordinal);
+        Assert.Equal("user (cli)", ans.Source.Display(includeGitIdentity: false, "Alice <a@example.com>"));
     }
 
     [Fact]

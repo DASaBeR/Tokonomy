@@ -291,4 +291,37 @@ public sealed class BenchHarnessTests : IDisposable
               - { name: d, provider: agy-cli, model: m }
             """)));
     }
+
+    [Fact]
+    public async Task Judge_records_judge_coverage_in_bench_quality_event()
+    {
+        var (taskset, config) = Setup();
+        using var ledger = new SqliteLedger(config.LedgerPath);
+        var judge = new ScriptedJudge(Approve, usd: 0.01m);
+
+        var benchId = await Runner(ledger, new BenchJudge("opus", judge, "opus")).RunAsync(
+            taskset, config, new BenchOptions
+            {
+                Strategies = [Strategy.CheapOnly],
+                Repeat = 1,
+                Judge = true,
+            },
+            Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer: null, default);
+
+        var only = Assert.Single(ledger.ListBenchResults(benchId));
+        Assert.True(only.Accepted);
+        Assert.Equal(1, judge.Calls);
+
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={config.LedgerPath};Mode=ReadOnly;Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT payload_json FROM events WHERE run_id = $r AND kind = 'bench_quality'";
+        cmd.Parameters.AddWithValue("$r", only.RunId);
+        var json = (string)cmd.ExecuteScalar()!;
+        using var doc = JsonDocument.Parse(json);
+        Assert.True(doc.RootElement.TryGetProperty("judge_coverage", out var cov));
+        Assert.Equal(1, cov.GetProperty("reviewed").GetInt32());
+        Assert.Equal(0, cov.GetProperty("unreviewed").GetInt32());
+        Assert.False(cov.GetProperty("truncated").GetBoolean());
+    }
 }

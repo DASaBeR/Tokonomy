@@ -26,7 +26,8 @@ only lag behind, and resume records what is missing.
 
 ## What resume does
 
-1. **Checks the run is resumable.** Status `RUNNING` (killed) or `ERROR` (Ctrl+C, an unexpected error), or
+1. **Checks the run is resumable.** Status `RUNNING` (killed), `ERROR` (Ctrl+C, an unexpected error),
+   `AWAITING DECISION` (waiting on a Pending Decision once answered via `tokonomy decide`, or answered interactively on resume), or
    `ABORTED (budget)` once the budget was raised. `PASS` has nothing to resume, `FAIL` is a verdict (a unit failed its
    gates or its escalation; use `run --plan <id> --again`), `PLANNED` never started.
 2. **Takes the run lock.** If another process still holds it, resume stops: a live run is never entered twice. The
@@ -57,6 +58,7 @@ only lag behind, and resume records what is missing.
 | an architect intervention | a completed plan revision from it is kept; edits it applied but did not commit are discarded; the intervention is asked again only if it was never recorded |
 | a takeover or correction | committed: the unit is accepted and the locks are restored; not committed: discarded, and the takeover cap counts any recorded attempt |
 | a review | the unit was not committed, so it runs and is reviewed again |
+| awaiting a human decision | answered via `tokonomy decide <id> <option>` (or interactively on resume): resumes cleanly from the saved patch or grant without repeating finished attempts; unanswered exits with code `3` |
 | the commit of an accepted unit | the commit exists: accepted; it does not: the unit runs again |
 
 ## When resume refuses

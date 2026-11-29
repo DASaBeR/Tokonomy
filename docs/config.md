@@ -8,7 +8,7 @@
 | `executors.yaml` | yes | Adapters for coding-agent CLIs |
 | `prices.yaml` | yes | Model prices used for cost accounting |
 | `ledger.db` | no | SQLite cost and outcome ledger |
-| `runs/`, `tmp/` | no | Per-run artifacts and gate reports |
+| `runs/`, `tmp/`, `reports/`, `audit/` | no | Per-run artifacts, gate reports, run reports, and local audit state |
 
 Commands find `.tokonomy/` by searching upward from the current directory, or take `--config <dir>`. Unknown keys are errors, reported with a line number. `tokonomy doctor` validates everything.
 
@@ -68,6 +68,8 @@ review:                        # strategy 5 only: architectural review of units 
   medium_risk_diff_lines: 150
   architect_changes: risk      # independent review of units the architect finished itself: off | risk | always
   # architect_review_model: ""  # optional second model for that review (default: models.architect, fresh context)
+  max_chunk_chars: 40000       # max diff characters per review chunk
+  max_chunks_per_review: 12    # ceiling before skipping partial review and recommending a split
 
 budget:
   max_usd_per_task: 3.00       # hard abort
@@ -85,6 +87,20 @@ gate_execution:                # REQUIRED when there are gates or prepare steps;
   provider: windows-sandbox    # windows-sandbox | host-unsafe
   network_policy: none         # gates: none | full
   prepare_network: full        # prepare steps: none | full
+
+decisions:
+  on_unit_failure: stop        # stop | skip (CLI: --on-unit-failure)
+  allow_escalation: false      # Solo/Review non-interactive escalation toggle (CLI: --allow-escalation)
+  max_escalation_usd: 0.50     # per-escalation cap when allow_escalation is true
+  on_review_findings: defer    # defer | ignore (non-interactive end-of-run findings)
+  on_dirty_workspace: abort    # security-sensitive actions never auto-approve
+
+reports:
+  dir: .tokonomy/reports       # optional report directory (relative to repository root or absolute)
+  include_git_identity: false  # default false: OS/git identity stays in local .tokonomy/audit/decisions.jsonl only
+
+default_mode: review           # solo | review | supervise
+extra_tests: risky_units       # supervise only: every_unit | risky_units | none (CLI: --extra-tests)
 ```
 
 ### Supervisor rules
@@ -443,6 +459,8 @@ or `isolation.worktree_root` (a relative value resolves against the repository r
 **Final review.** With `escalation.final_review: true`, one architect call reads the task, the rules, how each unit went and the combined diff after every unit has passed, and answers `APPROVE` or `CONCERNS`. It is **advisory**: it is recorded, shown by `run` and written to the transcript, but never changes the run status, because gates outrank opinions. A failed or unreadable review is recorded as unavailable.
 
 **Worker settings isolation.** For an executor whose command is `claude`, Tokonomy adds `--setting-sources ""` and `--strict-mcp-config` to every run, so the target repository's own hooks, `.claude` settings and MCP servers do not run as the worker (a cloned repository could otherwise execute commands of its choosing). This also applies to an `executors.yaml` written by an earlier version. If you wrote either flag in `cmd`, yours is kept. For a repository you wrote and trust, whose hooks or MCP servers the worker needs, set `trust_project_config: true` on that executor. See T21 in the [threat model](threat-model.md).
+
+**Per-unit shell approvals (`shell_needs` and `tokonomy decide`).** Plan units may list exact commands in `shell_needs`. Before running the unit, Tokonomy raises a security-sensitive `ShellApproval` Pending Decision per command (never auto-approved non-interactively) and passes approved grants through `ShellGrant`: Claude Code (`2.1.316`, local `--help` verified for `--allowedTools`, `--setting-sources`, `--strict-mcp-config`) receives `--allowedTools Bash(<cmd>)`, and OpenCode (`1.19.5`, V1 schema verified) receives a deny-by-default `opencode.json` `permission.bash` map (`"*": "deny"` plus explicit `"allow"` rules). End-to-end live model enforcement runs require explicit model spend and were not run automatically. When a run stops for any unresolved decision in non-interactive mode, it saves state under `AWAITING DECISION` and exits `3`; answer with `tokonomy decide <id> <option>` and continue via `tokonomy run --resume <run-id>`. Local identity claims are logged only to `.tokonomy/audit/decisions.jsonl`.
 
 **Unmetered executors that report usage.** Set `usage_format: agy-json` for the Antigravity CLI (tokens only, no cost; thinking tokens count as output). Set `usage_format: claude-json` and Tokonomy reads tokens and cost from Claude Code's `--output-format json` result. The figure is the agent's own API-equivalent estimate, so it is always recorded as **estimated**. The scaffolded `claude-code-sub` adapter uses this for Claude Code on a subscription login (no API key, no proxy, no endpoint override). A subscription is not billed per token, so treat its numbers as a size indicator, and check your plan's terms before running automated batches.
 
