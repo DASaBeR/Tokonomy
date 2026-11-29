@@ -63,8 +63,27 @@ public static class PlanQuality
         }
 
         var protectedGlobs = Supervisor.BuiltInProtectedPaths.Concat(protectedPaths ?? []).ToList();
+        var seenCriterionIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var unit in contract.Units)
         {
+            foreach (var tag in unit.RiskTags)
+            {
+                if (!RiskTags.IsValid(tag))
+                {
+                    issues.Add(new(PlanReadiness.ArchitecturallyInconsistent, "invalid_risk_tag", unit.Id,
+                        $"has unknown risk tag '{tag}'; allowed tags: {string.Join(", ", RiskTags.Allowed)}"));
+                }
+            }
+
+            foreach (var criterion in unit.AcceptanceItems)
+            {
+                if (!string.IsNullOrWhiteSpace(criterion.Id) && !seenCriterionIds.Add(criterion.Id.Trim()))
+                {
+                    issues.Add(new(PlanReadiness.ArchitecturallyInconsistent, "duplicate_requirement", unit.Id,
+                        $"requirement id '{criterion.Id}' is used twice"));
+                }
+            }
+
             foreach (var path in unit.ExpectedFiles)
             {
                 if (PlanPaths.Normalize(path) is not { } p)
@@ -107,6 +126,11 @@ public static class PlanQuality
         if (requirements.Count == 0)
         {
             issues.Add(new(PlanReadiness.Incomplete, "no_requirements", null, "the blueprint lists no requirements, so coverage cannot be checked"));
+        }
+
+        foreach (var duplicate in requirements.GroupBy(r => r.Id, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
+        {
+            issues.Add(new(PlanReadiness.ArchitecturallyInconsistent, "duplicate_requirement", null, $"requirement id '{duplicate.Key}' is used twice"));
         }
 
         foreach (var duplicate in contract.Decisions.GroupBy(d => d.Id, StringComparer.Ordinal).Where(g => g.Count() > 1))

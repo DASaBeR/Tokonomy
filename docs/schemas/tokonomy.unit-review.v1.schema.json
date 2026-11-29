@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tokonomy.dev/schemas/tokonomy.unit-review.v1.schema.json",
+  "title": "Tokonomy Unit Review Comments v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "run_id", "unit_id", "comments"],
+  "properties": {
+    "schema": { "const": "tokonomy.unit-review/1" },
+    "run_id": { "type": "string" },
+    "unit_id": { "type": "string" },
+    "model": { "type": "string" },
+    "unavailable": { "type": "boolean" },
+    "unavailable_reason": { "type": ["string", "null"] },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "file", "text", "confidence"],
+        "properties": {
+          "severity": { "enum": ["bug", "risk", "improvement", "missing_test"] },
+          "file": { "type": "string" },
+          "line": { "type": ["integer", "null"] },
+          "text": { "type": "string" },
+          "confidence": { "enum": ["high", "medium", "low"] },
+          "requirement": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "coverage": { "type": ["object", "null"] }
+  }
+}

@@ -2,6 +2,7 @@ using System.Text.Json;
 using Spectre.Console;
 using Tokonomy.Cli;
 using Tokonomy.Cli.Infrastructure;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Runtime.Ledger;
 
@@ -63,7 +64,10 @@ public sealed class CliTests : IDisposable
         Assert.True(File.Exists(Path.Combine(ConfigDir, "policy.yaml")));
         Assert.True(File.Exists(Path.Combine(ConfigDir, "executors.yaml")));
         Assert.True(File.Exists(Path.Combine(ConfigDir, "prices.yaml")));
-        Assert.Contains("ledger.db", File.ReadAllText(Path.Combine(ConfigDir, ".gitignore")), StringComparison.Ordinal);
+        var ignore = File.ReadAllText(Path.Combine(ConfigDir, ".gitignore"));
+        Assert.Contains("ledger.db", ignore, StringComparison.Ordinal);
+        Assert.Contains("reports/", ignore, StringComparison.Ordinal);
+        Assert.Contains("audit/", ignore, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -217,5 +221,60 @@ public sealed class CliTests : IDisposable
         var (exit, _) = await Run("frobnicate");
 
         Assert.NotEqual(0, exit);
+    }
+
+    [Theory]
+    [InlineData(RunStatus.Pass, RunExitCode.Completed, 0)]
+    [InlineData(RunStatus.AwaitingDecision, RunExitCode.StoppedNeedsInput, 3)]
+    [InlineData(RunStatus.Fail, RunExitCode.Failed, 1)]
+    [InlineData(RunStatus.AbortedBudget, RunExitCode.Failed, 1)]
+    [InlineData(RunStatus.Error, RunExitCode.Failed, 1)]
+    [InlineData(RunStatus.Running, RunExitCode.Failed, 1)]
+    [InlineData(RunStatus.Planned, RunExitCode.Failed, 1)]
+    public void RunExitCode_maps_status_and_preserves_stable_codes(RunStatus status, RunExitCode expected, int expectedCode)
+    {
+        var actual = RunExitCodeMapper.FromStatus(status);
+
+        Assert.Equal(expected, actual);
+        Assert.Equal(expectedCode, (int)actual);
+        Assert.Equal(2, (int)RunExitCode.CompletedWithBlocked);
+        Assert.Equal(3, (int)RunExitCode.StoppedNeedsInput);
+    }
+
+    [Fact]
+    public async Task Decide_lists_answers_and_resume_returns_exit_3_until_answered()
+    {
+        await Run("init", "--strong", "claude", "--cheap", "antigravity", "--path", _repo);
+        using (var ledger = new SqliteLedger(Path.Combine(ConfigDir, "ledger.db")))
+        {
+            ledger.StartRun(new RunRecord { Id = "run-dec", Strategy = "4", TaskId = "t", Repo = _repo, Status = RunStatus.AwaitingDecision, Started = DateTimeOffset.UtcNow });
+            ledger.RecordPendingDecision(new PendingDecision(
+                "dec_run-dec_1", "run-dec", "U1", DecisionType.ProtectedPath, "touched secrets",
+                [new DecisionOption("approve", "Approve", "keep"), new DecisionOption("stop", "Stop", "fail")],
+                null, true, DateTimeOffset.UtcNow));
+        }
+
+        var (listExit, listOut) = await Run("decide", "--list", "--config", ConfigDir, "--json");
+        Assert.Equal(0, listExit);
+        Assert.Contains("dec_run-dec_1", listOut, StringComparison.Ordinal);
+
+        var (waitExit, waitOut) = await Run("run", "--resume", "run-dec", "--config", ConfigDir);
+        Assert.Equal(3, waitExit);
+        Assert.Contains("tokonomy decide dec_run-dec_1", waitOut, StringComparison.Ordinal);
+
+        var (ansExit, ansOut) = await Run("decide", "dec_run-dec_1", "approve", "--config", ConfigDir);
+        Assert.Equal(0, ansExit);
+        Assert.Contains("Recorded 'approve'", ansOut, StringComparison.Ordinal);
+
+        // Shared event uses generic "user (cli)" and never writes OS account names.
+        using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(ConfigDir, "ledger.db")};Mode=ReadOnly;Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT payload_json FROM events WHERE run_id = 'run-dec' AND kind = 'decision_answered'";
+            var payload = (string)cmd.ExecuteScalar()!;
+            Assert.Contains("user (cli)", payload, StringComparison.Ordinal);
+            Assert.DoesNotContain(Environment.UserName, payload, StringComparison.Ordinal);
+        }
     }
 }

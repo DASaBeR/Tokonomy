@@ -11,6 +11,7 @@ public enum UnitProgress
     Pending,
     Running,
     Accepted,
+    Blocked,
     Failed,
 
     /// <summary>Dropped from the plan by a justified revision.</summary>
@@ -250,7 +251,35 @@ public sealed class PlanManager
 
     public void MarkAccepted(string unitId) => SetProgress(unitId, UnitProgress.Accepted);
 
+    public void MarkBlocked(string unitId) => SetProgress(unitId, UnitProgress.Blocked);
+
     public void MarkFailed(string unitId) => SetProgress(unitId, UnitProgress.Failed);
+
+    /// <summary>
+    /// The next pending unit whose <c>depends_on</c> contains at least one <see cref="UnitProgress.Blocked"/> unit,
+    /// together with the blocked dependency IDs that prevent it from starting.
+    /// </summary>
+    public (WorkUnit Unit, IReadOnlyList<string> BlockedDependencies)? NextBlockedDependent()
+    {
+        lock (_gate)
+        {
+            foreach (var unit in ContractValidator.Order(Current))
+            {
+                if (ProgressOf(unit.Id) != UnitProgress.Pending)
+                {
+                    continue;
+                }
+
+                var blockedDeps = unit.DependsOn.Where(d => ProgressOf(d) == UnitProgress.Blocked).ToList();
+                if (blockedDeps.Count > 0)
+                {
+                    return (unit, blockedDeps);
+                }
+            }
+
+            return null;
+        }
+    }
 
     /// <summary>Lessons that apply to a unit: global ones, and those naming the unit or the unit it was split from.</summary>
     public IReadOnlyList<Lesson> LessonsFor(string unitId)

@@ -1,0 +1,317 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Tokonomy.Core.Abstractions;
+using Tokonomy.Core.Config;
+using Tokonomy.Core.Decisions;
+using Tokonomy.Core.Model;
+using Tokonomy.Core.Supervision;
+using Tokonomy.Runtime.Executors;
+using Tokonomy.Runtime.Git;
+
+namespace Tokonomy.Runtime.Orchestration;
+
+public sealed partial class RunOrchestrator
+{
+    private enum DecisionLoopAction
+    {
+        Paused,
+        Approved,
+        Retry,
+        Stop,
+    }
+
+    private sealed record DecisionLoopStep(DecisionLoopAction Action, string Note, string? Feedback = null);
+
+    internal sealed record DecisionResumeStep(bool Failed, bool Accepted, string Note, string? Feedback, bool AllowDeps);
+
+    internal sealed record ShellApprovalStep(bool Paused, bool Stopped, string? Reason, ShellGrant Grant);
+
+    private string NextDecisionId(RunContext ctx)
+    {
+        ctx.DecisionSequence = Math.Max(ctx.DecisionSequence, ledger.ListDecisions(ctx.Request.RunId).Count) + 1;
+        return string.Create(CultureInfo.InvariantCulture, $"dec_{ctx.Request.RunId}_{ctx.DecisionSequence}");
+    }
+
+    private async Task<DecisionAnswer?> RaiseDecisionAsync(
+        RunContext ctx, PendingDecision decision, string? attemptPatch, string? unitId, string? unitStart, CancellationToken ct)
+    {
+        var request = ctx.Request;
+        var patchRelative = string.Empty;
+        if (!string.IsNullOrEmpty(attemptPatch))
+        {
+            patchRelative = Path.Combine("decisions", $"{decision.Id}.patch");
+            var full = Path.Combine(request.Artifacts.Directory, patchRelative);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            await File.WriteAllTextAsync(full, attemptPatch.ReplaceLineEndings("\n"), new UTF8Encoding(false), ct);
+        }
+
+        if (patchRelative.Length > 0)
+        {
+            var meta = new Dictionary<string, string>(decision.Metadata ?? new Dictionary<string, string>(), StringComparer.Ordinal)
+            {
+                ["patch_file"] = patchRelative,
+            };
+            decision = decision with { Metadata = meta };
+        }
+
+        ledger.RecordPendingDecision(decision);
+        ctx.Audit.RecordCreated(decision);
+        ledger.RecordEvent(request.RunId, _clock.UtcNow, "decision_requested", JsonSerializer.Serialize(new
+        {
+            decision_id = decision.Id,
+            unit_id = decision.UnitId,
+            type = decision.Type.ToString(),
+            security_sensitive = DecisionSecurity.IsSecuritySensitive(decision),
+        }, RunArtifacts.JsonOptions));
+        request.Artifacts.Append("decision_requested", new { decision.Id, decision.UnitId, type = decision.Type.ToString(), decision.Context });
+
+        var answer = await _decisionGate.RequestAsync(decision, ct);
+        if (answer is null)
+        {
+            if (unitStart is not null)
+            {
+                await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
+            }
+
+            ctx.PendingDecisionId = decision.Id;
+            if (unitId is not null)
+            {
+                ledger.UpsertUnit(request.RunId, unitId, ctx.Plan.Unit(unitId).Title, "awaiting_decision",
+                    ctx.History.TryGetValue(unitId, out var h) ? h.Attempts : 0,
+                    ctx.History.TryGetValue(unitId, out var h2) ? h2.Takeovers : 0);
+            }
+
+            SavePlanState(ctx);
+            SaveRunState(ctx, RunPhases.AwaitingDecision, unitId, unitStart);
+            return null;
+        }
+
+        ledger.RecordDecisionAnswer(answer);
+        ctx.ConsumedDecisions.Add(decision.Id);
+        var (gitName, gitEmail) = request.Policy.Reports.IncludeGitIdentity ? ctx.Audit.ReadGitIdentityClaim() : (null, null);
+        var identity = string.Join(" ", new[] { gitName, gitEmail is null ? null : $"<{gitEmail}>" }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        var sourceDisplay = answer.Source.Display(request.Policy.Reports.IncludeGitIdentity, identity);
+        ctx.Audit.RecordAnswered(decision, answer, "answered");
+        ledger.RecordEvent(request.RunId, _clock.UtcNow, "decision_answered", JsonSerializer.Serialize(new
+        {
+            decision_id = decision.Id,
+            option_id = answer.OptionId,
+            source = sourceDisplay,
+        }, RunArtifacts.JsonOptions));
+        request.Artifacts.Append("decision_answered", new { decision.Id, answer.OptionId, source = sourceDisplay });
+        return answer;
+    }
+
+    private async Task<ShellApprovalStep> EnsureShellApprovalsAsync(RunContext ctx, WorkUnit unit, string unitStart, CancellationToken ct)
+    {
+        var request = ctx.Request;
+        if (request.RawPrompt || unit.ShellNeeds.Count == 0 || request.Executor.Permissions.AllowAllCommands)
+        {
+            return new ShellApprovalStep(false, false, null, ShellGrant.None);
+        }
+
+        var commands = unit.ShellNeeds.Select(c => c.Trim()).Where(c => c.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+        var enforcement = ShellAccess.Enforcement(request.Executor);
+        var approved = new List<string>();
+        foreach (var cmd in commands)
+        {
+            var existing = ctx.AnsweredDecisions.FirstOrDefault(r =>
+                r.Decision.Type == DecisionType.ShellApproval &&
+                r.Decision.UnitId == unit.Id &&
+                r.Decision.Metadata is { } m &&
+                m.TryGetValue("command", out var recordedCmd) &&
+                string.Equals(recordedCmd, cmd, StringComparison.Ordinal));
+
+            DecisionAnswer? answer = existing?.Answer;
+            if (answer is null)
+            {
+                var decision = new PendingDecision(
+                    NextDecisionId(ctx),
+                    request.RunId,
+                    unit.Id,
+                    DecisionType.ShellApproval,
+                    $"Unit {unit.Id} ({unit.Title}) requests shell permission for command `{cmd}` (enforcement: {enforcement}).",
+                    [
+                        new DecisionOption("approve", $"Allow `{cmd}` for {unit.Id}", $"Worker in {unit.Id} may run `{cmd}` (per-command grant)"),
+                        new DecisionOption("deny_no_shell", $"Deny `{cmd}` (run without it)", "Worker attempts the unit with no grant for this command"),
+                        new DecisionOption("stop", "Stop run", "Fail the unit and stop execution"),
+                    ],
+                    DefaultOptionId: null,
+                    SecuritySensitive: true,
+                    _clock.UtcNow,
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["repo"] = request.RepoRoot,
+                        ["unit"] = unit.Id,
+                        ["command"] = cmd,
+                        ["executor"] = request.ExecutorName,
+                        ["enforcement"] = enforcement.ToString(),
+                    });
+                answer = await RaiseDecisionAsync(ctx, decision, attemptPatch: null, unit.Id, unitStart, ct);
+                if (answer is null)
+                {
+                    return new ShellApprovalStep(true, false, $"needs a human decision ({decision.Id}): {decision.Context}", ShellGrant.None);
+                }
+            }
+            else if (!ctx.ConsumedDecisions.Contains(existing!.Decision.Id))
+            {
+                ctx.ConsumedDecisions.Add(existing.Decision.Id);
+            }
+
+            switch (answer.OptionId)
+            {
+                case "approve":
+                    approved.Add(cmd);
+                    break;
+                case "stop":
+                    return new ShellApprovalStep(false, true, $"shell permission '{cmd}' denied (stop)", ShellGrant.None);
+            }
+        }
+
+        return new ShellApprovalStep(false, false, null, ShellGrant.Of(approved));
+    }
+
+    private async Task<DecisionResumeStep?> TryResumeAnsweredHumanDecisionAsync(
+        RunContext ctx, WorkUnit unit, UnitState state, UnitTrack track, string unitStart,
+        HashSet<string> approvedProtectedPaths, CancellationToken ct)
+    {
+        var pending = ctx.AnsweredDecisions.FirstOrDefault(r =>
+            r.Decision.UnitId == unit.Id &&
+            r.Answer is not null &&
+            r.Decision.Type is DecisionType.ProtectedPath or DecisionType.NewDependency or DecisionType.HumanReview &&
+            !ctx.ConsumedDecisions.Contains(r.Decision.Id));
+        if (pending is null)
+        {
+            return null;
+        }
+
+        ctx.ConsumedDecisions.Add(pending.Decision.Id);
+        var answer = pending.Answer!;
+        if (string.Equals(answer.OptionId, "stop", StringComparison.OrdinalIgnoreCase))
+        {
+            return new DecisionResumeStep(Failed: true, Accepted: false, Note: $"human stopped {unit.Id} on decision {pending.Decision.Id}", Feedback: null, AllowDeps: false);
+        }
+
+        if (string.Equals(answer.OptionId, "retry", StringComparison.OrdinalIgnoreCase))
+        {
+            var reason = string.IsNullOrWhiteSpace(answer.Detail)
+                ? $"Human rejected the previous attempt ({pending.Decision.Context}). Solve the unit another way."
+                : $"Human feedback ({pending.Decision.Type}): {answer.Detail}";
+            return new DecisionResumeStep(Failed: false, Accepted: false, Note: "retrying after decision", Feedback: reason, AllowDeps: false);
+        }
+
+        var allowDeps = pending.Decision.Type == DecisionType.NewDependency;
+        if (pending.Decision.Type == DecisionType.ProtectedPath &&
+            pending.Decision.Metadata is { } meta &&
+            meta.TryGetValue("paths", out var pathsJson))
+        {
+            foreach (var p in JsonSerializer.Deserialize<List<string>>(pathsJson) ?? [])
+            {
+                approvedProtectedPaths.Add(p);
+            }
+        }
+
+        var patchPath = pending.Decision.Metadata?.TryGetValue("patch_file", out var rel) == true
+            ? Path.Combine(ctx.Request.Artifacts.Directory, rel)
+            : null;
+        if (patchPath is not null && File.Exists(patchPath))
+        {
+            await ctx.Workspace.ApplyPatchAsync(patchPath, ct);
+        }
+
+        var diff = await ctx.Workspace.DiffAsync(unitStart, ct);
+        if (diff.ChangedPaths.Count == 0)
+        {
+            return new DecisionResumeStep(Failed: false, Accepted: false, Note: "approved", Feedback: answer.Detail, AllowDeps: allowDeps);
+        }
+
+        var (gateResults, _) = await RunGatesAsync(ctx.Request, $"{unit.Id}-dec", ctx.Workspace.Path, diff, ctx.Gates, ctx.Baseline, ctx.Locks, ct,
+            ctx.Adaptive ? ctx.Plan.LessonsFor(unit.Id) : []);
+        if (gateResults.Any(g => g.Blocking))
+        {
+            return new DecisionResumeStep(Failed: false, Accepted: false, Note: "approved but gates failed",
+                Feedback: BriefWriter.Feedback("Approved human decision, but checks failed", gateResults), AllowDeps: allowDeps);
+        }
+
+        if (ctx.Adaptive && architect is not null && pending.Decision.Type != DecisionType.HumanReview)
+        {
+            var deviation = PlanDeviation.Detect(unit, diff.ChangedPaths, ctx.AcceptanceDir);
+            var verdict = await ReviewAsync(ctx, unit, state, track, null, diff, gateResults, deviation, unitStart, ct);
+            if (verdict.Kind == StepKind.Resume)
+            {
+                return new DecisionResumeStep(Failed: false, Accepted: false, Note: "approved; review asked changes", Feedback: verdict.Feedback, AllowDeps: allowDeps);
+            }
+
+            if (verdict.Kind is StepKind.Failed or StepKind.Human or StepKind.Replaced)
+            {
+                await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
+                return new DecisionResumeStep(Failed: true, Accepted: false, Note: verdict.Note, Feedback: null, AllowDeps: allowDeps);
+            }
+        }
+
+        await ctx.Workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
+        return new DecisionResumeStep(Failed: false, Accepted: true, Note: $"accepted after human approval ({pending.Decision.Id})", Feedback: null, AllowDeps: allowDeps);
+    }
+
+    private async Task<DecisionLoopStep> HandleHumanDecisionInLoopAsync(
+        RunContext ctx, WorkUnit unit, DecisionType type, string contextText,
+        UnitDiff diff, string unitStart, HashSet<string> approvedProtectedPaths, CancellationToken ct)
+    {
+        var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["unit_start"] = unitStart,
+        };
+        if (type == DecisionType.ProtectedPath)
+        {
+            metadata["paths"] = JsonSerializer.Serialize(diff.ChangedPaths);
+        }
+
+        var decision = new PendingDecision(
+            NextDecisionId(ctx),
+            ctx.Request.RunId,
+            unit.Id,
+            type,
+            contextText,
+            [
+                new DecisionOption("approve", "Approve and keep this change", "Accept the guarded/protected change for this unit"),
+                new DecisionOption("retry", "Reject and retry unit", "Discard this attempt and ask the worker to try another approach"),
+                new DecisionOption("stop", "Stop unit", "Discard this attempt and stop the unit as failed"),
+            ],
+            DefaultOptionId: null,
+            SecuritySensitive: true,
+            _clock.UtcNow,
+            metadata);
+
+        var answer = await RaiseDecisionAsync(ctx, decision, diff.Patch, unit.Id, unitStart, ct);
+        if (answer is null)
+        {
+            return new DecisionLoopStep(DecisionLoopAction.Paused, $"needs a human decision ({decision.Id}): {contextText}");
+        }
+
+        switch (answer.OptionId)
+        {
+            case "approve":
+                if (type == DecisionType.ProtectedPath)
+                {
+                    foreach (var p in diff.ChangedPaths)
+                    {
+                        approvedProtectedPaths.Add(p);
+                    }
+                }
+
+                return new DecisionLoopStep(DecisionLoopAction.Approved, $"approved by {answer.Source.Display()} ({decision.Id})");
+            case "retry":
+                await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
+                return new DecisionLoopStep(
+                    DecisionLoopAction.Retry,
+                    $"rejected by {answer.Source.Display()}",
+                    string.IsNullOrWhiteSpace(answer.Detail)
+                        ? $"Human rejected the previous attempt ({contextText}). Solve without it."
+                        : $"Human feedback ({type}): {answer.Detail}");
+            default:
+                await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
+                return new DecisionLoopStep(DecisionLoopAction.Stop, $"stopped by human decision ({decision.Id}): {contextText}");
+        }
+    }
+}

@@ -26,6 +26,26 @@ public sealed class BuildSettings : CommonSettings
     [CommandOption("--keep-worktree")]
     [Description("Keep the run worktree on disk for inspection (the run branch is always kept).")]
     public bool KeepWorktree { get; init; }
+
+    [CommandOption("-m|--mode <MODE>")]
+    [Description("Execution mode: solo, review (default), or supervise.")]
+    public string? Mode { get; init; }
+
+    [CommandOption("--extra-tests <POLICY>")]
+    [Description("Extra edge-case tests in supervise mode: every_unit, risky_units, or none.")]
+    public string? ExtraTests { get; init; }
+
+    [CommandOption("--reports-dir <DIR>")]
+    [Description("Directory where run reports are written (overrides policy.yaml).")]
+    public string? ReportsDir { get; init; }
+
+    [CommandOption("--on-unit-failure <POLICY>")]
+    [Description("Non-interactive failure policy override: stop or skip.")]
+    public string? OnUnitFailure { get; init; }
+
+    [CommandOption("--allow-escalation")]
+    [Description("Permit non-interactive escalation up to decisions.max_escalation_usd.")]
+    public bool AllowEscalation { get; init; }
 }
 
 /// <summary>
@@ -82,7 +102,7 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
 
         // 2. Plan.
         var planner = new PlanCommand(console, runner, services);
-        var (planExit, runId, planned) = await planner.PlanCoreAsync(config, new PlanSettings { Task = task, Strategy = Strategy.Default.Id, Config = config.ConfigDirectory, NoQuestions = settings.Yes }, cancellationToken);
+        var (planExit, runId, planned) = await planner.PlanCoreAsync(config, new PlanSettings { Task = task, Mode = settings.Mode, Config = config.ConfigDirectory, NoQuestions = settings.Yes }, cancellationToken);
         if (planned is null || runId is null)
         {
             return planExit;
@@ -108,7 +128,17 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
         }
 
         // 4. Build and verify.
-        var runSettings = new RunSettings { Plan = runId, Config = config.ConfigDirectory, KeepWorktree = settings.KeepWorktree };
+        var runSettings = new RunSettings
+        {
+            Plan = runId,
+            Config = config.ConfigDirectory,
+            KeepWorktree = settings.KeepWorktree,
+            Mode = settings.Mode,
+            ExtraTests = settings.ExtraTests,
+            ReportsDir = settings.ReportsDir,
+            OnUnitFailure = settings.OnUnitFailure,
+            AllowEscalation = settings.AllowEscalation,
+        };
         var (runExit, outcome) = await new RunCommand(console, runner, services).RunPlanAsync(config, runSettings, quietHeader: true, cancellationToken);
         if (outcome is null || outcome.Status != RunStatus.Pass)
         {
@@ -122,7 +152,7 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
         if (!merge)
         {
             console.MarkupLine($"Merge it when you are ready: [bold]git merge {Markup.Escape(outcome.Branch)}[/]");
-            return ExitCodes.Ok;
+            return (int)RunExitCodeMapper.FromStatus(outcome.Status);
         }
 
         try
@@ -152,6 +182,6 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
             await git.RunAsync(config.RepoRoot, ["merge", "--abort"], cancellationToken, allowFailure: true);
         }
 
-        return ExitCodes.Ok;
+        return (int)RunExitCodeMapper.FromStatus(outcome.Status);
     }
 }

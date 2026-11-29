@@ -222,4 +222,29 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         Assert.Equal(2, executor.Calls.Count);
         Assert.Equal("feature v2\n", _repo.Git("show", $"{outcome.Branch}:app.txt"));
     }
+
+    [Fact]
+    public async Task Final_review_chunks_large_diff_merges_without_diff_and_records_coverage()
+    {
+        var policy = ReviewPolicy();
+        policy.Review.MaxChunkChars = 500;
+        policy.Review.MaxChunksPerReview = 8;
+        var executor = new FakeExecutor((_, dir) =>
+        {
+            File.WriteAllText(Path.Combine(dir, "app.txt"), "feature v2\n");
+            File.WriteAllText(Path.Combine(dir, "f1.cs"), new string('a', 400) + "\n");
+            File.WriteAllText(Path.Combine(dir, "f2.cs"), new string('b', 400) + "\n");
+        });
+        var architect = new FakeArchitect("VERDICT: APPROVE\nSUMMARY: All chunks verified.\n");
+
+        var outcome = await Run(executor, Strategy.Supervised, architect, policy);
+
+        Assert.Equal(RunStatus.Pass, outcome.Status);
+        Assert.Equal(ReviewVerdict.Approve, outcome.Review?.Verdict);
+        Assert.NotNull(outcome.Review?.Coverage);
+        Assert.False(outcome.Review!.Coverage!.Truncated);
+        Assert.True(architect.Requests.Count >= 3); // >= 2 chunk calls + 1 merge call
+        Assert.Contains("Per-chunk review results", architect.Requests[^1].User, StringComparison.Ordinal);
+        Assert.DoesNotContain("diff --git", architect.Requests[^1].User, StringComparison.Ordinal);
+    }
 }

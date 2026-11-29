@@ -31,6 +31,14 @@ public sealed class Policy
 
     public BudgetConfig Budget { get; set; } = new();
     public IsolationConfig Isolation { get; set; } = new();
+    public DecisionsConfig Decisions { get; set; } = new();
+    public ReportsConfig Reports { get; set; } = new();
+
+    /// <summary>Default execution mode when <c>--mode</c> is not specified: <c>solo</c>, <c>review</c> (default), or <c>supervise</c>.</summary>
+    public string DefaultMode { get; set; } = "review";
+
+    /// <summary>When <c>supervise</c> mode writes extra edge-case tests: <c>every_unit</c>, <c>risky_units</c> (default), or <c>none</c>.</summary>
+    public string ExtraTests { get; set; } = "risky_units";
 
     /// <summary>
     /// Where gates and prepare steps run. Null (section absent) is not a default: a run that has to execute a gate
@@ -349,4 +357,47 @@ public sealed class ReviewConfig
 
     /// <summary>Optional different model for reviewing architect-written changes (default: <c>models.architect</c>).</summary>
     public string? ArchitectReviewModel { get; set; }
+
+    /// <summary>Maximum diff characters sent in a single review chunk (larger diffs are split cleanly at file or hunk boundaries).</summary>
+    public int MaxChunkChars { get; set; } = 40_000;
+
+    /// <summary>Maximum review chunks per review call before skipping partial review and recommending a split.</summary>
+    public int MaxChunksPerReview { get; set; } = 12;
+}
+
+/// <summary><c>decisions</c> in policy.yaml: non-interactive handling for Pending Decisions.</summary>
+public sealed class DecisionsConfig
+{
+    public const string OnUnitFailureStop = "stop";
+    public const string OnUnitFailureSkip = "skip";
+    public const string OnReviewFindingsDefer = "defer";
+    public const string OnReviewFindingsIgnore = "ignore";
+    public const string OnDirtyAbort = "abort";
+
+    /// <summary>What non-interactive runs do when a unit fails repeatedly: <c>stop</c> (default) or <c>skip</c>.</summary>
+    public string OnUnitFailure { get; set; } = OnUnitFailureStop;
+
+    /// <summary>Solo / Review only: permit non-interactive escalation up to <see cref="MaxEscalationUsd"/>.</summary>
+    public bool AllowEscalation { get; set; }
+
+    /// <summary>Per-escalation spend ceiling when <see cref="AllowEscalation"/> is true.</summary>
+    public decimal MaxEscalationUsd { get; set; } = 0.50m;
+
+    /// <summary>End-of-run review findings policy when non-interactive: <c>defer</c> (default) or <c>ignore</c>.</summary>
+    public string OnReviewFindings { get; set; } = OnReviewFindingsDefer;
+
+    /// <summary>Non-interactive dirty workspace policy: always <c>abort</c> (commit/stash require a person).</summary>
+    public string OnDirtyWorkspace { get; set; } = OnDirtyAbort;
+}
+
+/// <summary><c>reports</c> in policy.yaml: where run and unit reports are stored.</summary>
+public sealed class ReportsConfig
+{
+    public const string DefaultDir = ".tokonomy/reports";
+
+    /// <summary>Custom report directory (relative to the repository root, or absolute). Unset uses the global setting or <c>.tokonomy/reports/</c>.</summary>
+    public string? Dir { get; set; }
+
+    /// <summary>Include git user.name/email claims in shared reports (default false: only local audit logs record identity).</summary>
+    public bool IncludeGitIdentity { get; set; }
 }

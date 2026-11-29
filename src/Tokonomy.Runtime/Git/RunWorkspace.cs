@@ -260,6 +260,48 @@ public sealed class RunWorkspace
     }
 
     /// <summary>
+    /// Saves the worktree's current non-ignored partial changes (tracked + untracked, never git-ignored secrets)
+    /// onto <paramref name="sideBranch"/> branched from <paramref name="resetToSha"/>, then checks back out
+    /// <see cref="Branch"/> and resets the worktree cleanly to <paramref name="resetToSha"/>.
+    /// </summary>
+    public async Task<string> CommitSideBranchAsync(
+        string sideBranch, string resetToSha, string message, CancellationToken ct, IReadOnlyCollection<string>? keepLinks = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sideBranch);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resetToSha);
+
+        var keep = new HashSet<string>(keepLinks ?? [], StringComparer.OrdinalIgnoreCase);
+        WorktreeGuard.Unlink(WorktreeGuard.FindLinks(Path).Where(l => l.Escapes && !keep.Contains(l.RelativePath)));
+        VerifyGitLink();
+
+        await Git(["checkout", "--quiet", "-B", sideBranch], ct);
+        try
+        {
+            await Git(["add", "-A", "--", ".", .. ExcludedPathspecs], ct);
+            var hasIdentity = !string.IsNullOrWhiteSpace(await Git(["config", "user.email"], ct, allowFailure: true));
+            List<string> args = hasIdentity ? [] : ["-c", "user.name=Tokonomy", "-c", "user.email=tokonomy@localhost"];
+            await Git([.. args, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", message], ct);
+            return await HeadAsync(ct);
+        }
+        finally
+        {
+            await Git(["checkout", "--quiet", Branch], ct);
+            await ResetAsync(resetToSha, ct, keepLinks);
+        }
+    }
+
+    /// <summary>Applies a previously captured unified diff patch into the worktree (no-op when empty).</summary>
+    public async Task ApplyPatchAsync(string patchFile, CancellationToken ct)
+    {
+        if (!File.Exists(patchFile) || new FileInfo(patchFile).Length == 0)
+        {
+            return;
+        }
+
+        await Git(["apply", "--whitespace=nowarn", patchFile], ct);
+    }
+
+    /// <summary>
     /// Discards everything since <paramref name="sha"/>. Ignored files (deps, build output) are kept. Links that lead
     /// outside the worktree are removed first (except <paramref name="keepLinks"/>, e.g. links a prepare step created),
     /// so git never writes tracked files through one.

@@ -87,12 +87,13 @@ public sealed class Planner(IProvider provider, string model)
         - Order units so dependencies come first; list them in depends_on.
         - Rules are project constraints the implementation must respect (architecture, style, safety). Keep them short.
         - The don't list names tempting mistakes to avoid.
-        - Acceptance items describe observable checks (tests that should pass, behavior to verify).
+        - Acceptance items describe observable checks and each carries a unique requirement id (R1, R2, ...).
+        - Risk: list of risk tags from ["security", "money", "data", "concurrency", "logic"], or [] when not risky.
 
         Respond with ONLY a JSON object, no prose, matching (omit "tests" unless the section below requires them):
         {
           "units": [
-            {"id": "U1", "title": "...", "spec": "...", "depends_on": [], "files": ["path"], "acceptance": ["..."]}
+            {"id": "U1", "title": "...", "spec": "...", "depends_on": [], "files": ["path"], "acceptance": [{"id": "R1", "text": "..."}], "risk": []}
           ],
           "rules": [{"id": "R1", "text": "..."}],
           "dont": ["..."]
@@ -140,7 +141,7 @@ public sealed class Planner(IProvider provider, string model)
          "units": [{"id": "U1", "title": "...", "objective": "...", "spec": "short summary paragraph", "depends_on": [],
            "files": {"create": ["path"], "modify": ["path"], "avoid": ["path or dir/"]}, "references": ["path"],
            "steps": ["..."], "interfaces": ["..."], "decisions": ["ADR-1"], "constraints": ["..."], "edge_cases": ["..."],
-           "requirements": ["REQ-1"], "acceptance": ["..."], "verification": ["..."], "risk": "low"}],
+           "requirements": ["REQ-1"], "acceptance": [{"id": "R1", "text": "..."}], "verification": ["..."], "shell_needs": [], "risk": []}],
          "rules": [{"id": "R1", "text": "..."}],
          "dont": ["..."]}
         Unit ids: a letter followed by letters, digits, '-' or '_' (e.g. U1).

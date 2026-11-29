@@ -155,7 +155,7 @@ internal sealed class ConsoleObserver(IAnsiConsole console, Contract? contract =
         var color = review.Verdict switch
         {
             UnitReviewVerdict.Approve => "green",
-            UnitReviewVerdict.ApproveWithWarnings or UnitReviewVerdict.Unavailable => "yellow",
+            UnitReviewVerdict.ApproveWithWarnings or UnitReviewVerdict.SplitRecommended or UnitReviewVerdict.Unavailable => "yellow",
             _ => "red",
         };
         console.MarkupLine($"  [{color}]architect review: {Markup.Escape(review.Verdict.ToString())}[/] [grey]{Markup.Escape(Ui.Shorten(review.Summary, 160))}[/]");
@@ -163,6 +163,44 @@ internal sealed class ConsoleObserver(IAnsiConsole console, Contract? contract =
         {
             console.MarkupLine($"    [grey]- {Markup.Escape(Ui.Shorten(finding.ToString(), 200))}[/]");
         }
+    }
+
+    public void ReviewCommentsRecorded(WorkUnit unit, ReviewCommentReport report, string? reportPath)
+    {
+        _working.Stop();
+        var bugs = report.Comments.Count(c => c.Severity == ReviewComment.SeverityBug);
+        var risks = report.Comments.Count(c => c.Severity == ReviewComment.SeverityRisk);
+        var tests = report.Comments.Count(c => c.Severity == ReviewComment.SeverityMissingTest);
+        var improvements = report.Comments.Count(c => c.Severity == ReviewComment.SeverityImprovement);
+        var parts = new List<string>();
+        if (bugs > 0) parts.Add($"{bugs} bug{(bugs == 1 ? "" : "s")}");
+        if (risks > 0) parts.Add($"{risks} risk{(risks == 1 ? "" : "s")}");
+        if (tests > 0) parts.Add($"{tests} missing test{(tests == 1 ? "" : "s")}");
+        if (improvements > 0) parts.Add($"{improvements} improvement{(improvements == 1 ? "" : "s")}");
+        var counts = parts.Count == 0 ? "0 comments" : string.Join(" · ", parts);
+        var pathPart = reportPath is null ? "" : $" [grey]({Markup.Escape(reportPath)})[/]";
+        console.MarkupLine($"  [bold]{Markup.Escape(unit.Id)} done[/] · {Markup.Escape(counts)}{pathPart}");
+    }
+
+    public void ExtraTestsFinished(WorkUnit unit, ExtraTestsReport report, string? reportPath)
+    {
+        _working.Stop();
+        console.MarkupLine($"  [grey]extra tests {Markup.Escape(unit.Id)}:[/] {report.Accepted.Count} run, {report.Dropped.Count} dropped" +
+                           (reportPath is null ? "" : $" [grey]({Markup.Escape(reportPath)})[/]"));
+    }
+
+    public void UnitBlocked(WorkUnit unit, BlockedUnitRef blocked, string? reportPath)
+    {
+        _working.Stop();
+        console.MarkupLine($"  [yellow]⊘ {Markup.Escape(unit.Id)} blocked[/] · branch [bold]{Markup.Escape(blocked.Branch)}[/]" +
+                           (reportPath is null ? "" : $" [grey]({Markup.Escape(reportPath)})[/]"));
+    }
+
+    public void TakingOver(WorkUnit unit, decimal? estimatedUsd)
+    {
+        _working.Stop();
+        var est = estimatedUsd is { } u ? $" (~${u:0.00##})" : "";
+        console.MarkupLine($"[yellow]Taking over {Markup.Escape(unit.Id)}{Markup.Escape(est)}[/]");
     }
 
     public void Dispose() => _working.Dispose();

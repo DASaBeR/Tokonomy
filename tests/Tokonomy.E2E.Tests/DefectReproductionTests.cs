@@ -156,7 +156,7 @@ public sealed class DefectReproductionTests : IDisposable
 
     // ------------------------------------------------------------------------------------------------ D3
 
-    [Fact(Skip = "Open defect D3: fixed by resumable human decisions (Milestone 4); remove this Skip with the fix")]
+    [Fact]
     [Trait("Defect", "D3")]
     public async Task D3_a_run_stopped_for_a_human_decision_is_paused_not_failed()
     {
@@ -197,11 +197,76 @@ public sealed class DefectReproductionTests : IDisposable
         var config = new TokonomyConfig { ConfigDirectory = _config, Policy = policy, Executors = new ExecutorsFile(), Issues = [] };
         var (problem, _) = RunCommand.PrepareResume(config, _ledger, "run-1");
         Assert.DoesNotContain("failed on a verdict", problem ?? "", StringComparison.Ordinal);
+        Assert.Contains("waiting for decision", problem ?? "", StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Defect", "D3")]
+    public async Task D3_approve_via_decide_and_resume_completes_without_repeating_work()
+    {
+        var policy = PolicyWithGate();
+        policy.Escalation.ProtectedPaths = ["config/secrets.json"];
+        var executor = new FakeExecutor((_, dir) =>
+        {
+            File.WriteAllText(Path.Combine(dir, "app.txt"), "feature v2\n");
+            Directory.CreateDirectory(Path.Combine(dir, "config"));
+            File.WriteAllText(Path.Combine(dir, "config", "secrets.json"), "{}\n");
+        });
+        var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "Add 'feature' to app.txt" }] };
+        new RunArtifacts(_config, "run-1").SavePlan(new PlanFile
+        {
+            RunId = "run-1",
+            Task = "t",
+            Strategy = Strategy.Supervised.Id,
+            BaseSha = _repo.Head,
+            Created = DateTimeOffset.UtcNow,
+            Contract = contract,
+        });
+
+        var paused = await Run(contract, policy, executor, Strategy.Supervised, new FakeArchitect("unused"));
+        Assert.Equal(RunStatus.AwaitingDecision, paused.Status);
+        Assert.Single(executor.Calls);
+
+        var pending = Assert.Single(_ledger.ListDecisions("run-1", pendingOnly: true));
+        _ledger.RecordDecisionAnswer(new Tokonomy.Core.Decisions.DecisionAnswer(
+            pending.Decision.Id,
+            "approve",
+            new Tokonomy.Core.Decisions.DecisionSource(Tokonomy.Core.Decisions.DecisionSourceKind.Cli, "decide"),
+            null,
+            DateTimeOffset.UtcNow));
+
+        var config = new TokonomyConfig { ConfigDirectory = _config, Policy = policy, Executors = new ExecutorsFile(), Issues = [] };
+        var (problem, resumeReq) = RunCommand.PrepareResume(config, _ledger, "run-1");
+        Assert.Null(problem);
+        Assert.NotNull(resumeReq);
+
+        var resumed = await new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor).RunAsync(new RunRequest
+        {
+            RunId = "run-1",
+            Contract = contract,
+            RepoRoot = _repo.Path,
+            BaseSha = _repo.Head,
+            Policy = policy,
+            ExecutorName = "fake",
+            Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
+            Artifacts = new RunArtifacts(_config, "run-1"),
+            WorkerModel = policy.Models.Worker,
+            UseGates = Strategy.Supervised.UseGates,
+            AllowEscalation = Strategy.Supervised.AllowEscalation,
+            AdaptiveSupervision = Strategy.Supervised.AdaptiveSupervision,
+            MaxAttempts = Strategy.Supervised.MaxAttempts,
+            Resume = resumeReq,
+        }, null, default);
+
+        Assert.Equal(RunStatus.Pass, resumed.Status);
+        Assert.Single(executor.Calls); // completed attempt work was replayed, never repeated
+        Assert.Equal("feature v2\n", _repo.Git("show", $"{resumed.Branch}:app.txt"));
+        Assert.Equal("{}\n", _repo.Git("show", $"{resumed.Branch}:config/secrets.json"));
     }
 
     // ------------------------------------------------------------------------------------------------ D4
 
-    [Fact(Skip = "Open defect D4: fixed by full-coverage review (Milestone 5); remove this Skip with the fix")]
+    [Fact]
     [Trait("Defect", "D4")]
     public async Task D4_the_unit_review_sees_every_changed_file_of_a_large_diff()
     {

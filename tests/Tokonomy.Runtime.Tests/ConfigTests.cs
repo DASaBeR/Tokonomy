@@ -133,6 +133,12 @@ public class ConfigLoaderTests
     [InlineData("gates:\n  - { cmd: [] }\n", "non-empty cmd")]
     [InlineData("gates:\n  - { type: magic }\n", "unknown type")]
     [InlineData("budget:\n  max_usd_per_task: 0\n", "max_usd_per_task")]
+    [InlineData("review:\n  max_chunk_chars: 0\n", "max_chunk_chars")]
+    [InlineData("review:\n  max_chunks_per_review: 0\n", "max_chunks_per_review")]
+    [InlineData("decisions:\n  on_unit_failure: maybe\n", "decisions.on_unit_failure")]
+    [InlineData("decisions:\n  max_escalation_usd: -1\n", "decisions.max_escalation_usd")]
+    [InlineData("decisions:\n  on_review_findings: fix\n", "decisions.on_review_findings")]
+    [InlineData("decisions:\n  on_dirty_workspace: stash\n", "decisions.on_dirty_workspace")]
     [InlineData("executors:\n  default: nope\n", "not defined")]
     [InlineData("provider:\n  base_url: ftp://x\n", "http(s)")]
     public void Invalid_policy_is_rejected(string yaml, string expectedMessage)
@@ -195,6 +201,50 @@ public class ConfigLoaderTests
         var nested = Directory.CreateDirectory(Path.Combine(tmp.Path, "a", "b")).FullName;
 
         Assert.Equal(Path.Combine(tmp.Path, ".tokonomy"), ConfigLoader.FindConfigDirectory(nested));
+    }
+}
+
+public class ReportsLocationTests
+{
+    [Fact]
+    public void Precedence_prefers_run_flag_then_project_then_global_then_default()
+    {
+        using var tmp = new TempDir();
+        var root = Path.GetFullPath(tmp.Path);
+
+        Assert.Equal(Path.Combine(root, ".tokonomy", "reports"), ReportsLocation.Resolve(root));
+        Assert.Equal(Path.Combine(root, "global-reports"), ReportsLocation.Resolve(root, globalConfig: "global-reports"));
+        Assert.Equal(Path.Combine(root, "docs", "tokonomy"), ReportsLocation.Resolve(root, projectConfig: "docs/tokonomy", globalConfig: "global-reports"));
+        Assert.Equal(Path.Combine(root, "cli-reports"), ReportsLocation.Resolve(root, runFlag: "cli-reports", projectConfig: "docs/tokonomy", globalConfig: "global-reports"));
+    }
+
+    [Fact]
+    public void Blank_candidates_fall_through_and_absolute_paths_stay_rooted()
+    {
+        using var tmp = new TempDir();
+        var root = Path.GetFullPath(tmp.Path);
+        var abs = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "tk-abs-reports"));
+
+        Assert.Equal(abs, ReportsLocation.Resolve(root, runFlag: "   ", projectConfig: abs, globalConfig: "ignored"));
+        Assert.Equal(Path.Combine(root, ".tokonomy", "reports"), ReportsLocation.Resolve(root, runFlag: "", projectConfig: "  ", globalConfig: null));
+    }
+
+    [Fact]
+    public void Policy_reports_dir_loads_and_validates()
+    {
+        using var tmp = new TempDir();
+        var dir = Scaffolder.Init(tmp.Path, force: false).ConfigDirectory;
+        File.AppendAllText(Path.Combine(dir, "policy.yaml"), "\nreports:\n  dir: docs/tokonomy\n");
+
+        var config = ConfigLoader.Load(dir);
+
+        Assert.False(config.HasErrors, string.Join("\n", config.Issues));
+        Assert.Equal("docs/tokonomy", config.Policy.Reports.Dir);
+        Assert.Equal(Path.Combine(Path.GetFullPath(tmp.Path), "docs", "tokonomy"), ReportsLocation.Resolve(config));
+
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), "reports:\n  dir: \"   \"\n");
+        var bad = ConfigLoader.Load(dir);
+        Assert.Contains(bad.Issues, i => i.Severity == Severity.Error && i.Message.Contains("reports.dir", StringComparison.Ordinal));
     }
 }
 
@@ -290,5 +340,24 @@ public class GateExecutionValidationTests
         Assert.Equal("keep-on-failure", g.CleanupPolicy);
         Assert.Equal("none", g.PrepareNetwork);
         Assert.Equal(["C:/Program Files/dotnet"], g.Toolchains);
+    }
+
+    [Fact]
+    public void Mode_and_extra_tests_settings_validate_and_load()
+    {
+        var invalid = new Policy { DefaultMode = "invalid", ExtraTests = "sometimes" };
+        var errors = ConfigLoader.Validate(invalid, "policy.yaml").Where(i => i.Severity == Severity.Error).Select(i => i.Message).ToList();
+        Assert.Contains(errors, m => m.Contains("default_mode", StringComparison.Ordinal));
+        Assert.Contains(errors, m => m.Contains("extra_tests", StringComparison.Ordinal));
+
+        using var tmp = new TempDir();
+        var dir = Scaffolder.Init(tmp.Path, force: false).ConfigDirectory;
+        var path = Path.Combine(dir, "policy.yaml");
+        File.AppendAllText(path, "\ndefault_mode: supervise\nextra_tests: every_unit\n");
+
+        var loaded = ConfigLoader.Load(dir);
+        Assert.False(loaded.HasErrors, string.Join("\n", loaded.Issues));
+        Assert.Equal("supervise", loaded.Policy.DefaultMode);
+        Assert.Equal("every_unit", loaded.Policy.ExtraTests);
     }
 }

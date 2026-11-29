@@ -91,6 +91,24 @@ internal static partial class PlanJson
     public static Contract ToContract(string task, ContractDto dto)
     {
         var units = (dto.Units ?? []).Select(u => u.ToUnit()).ToList();
+        var nextReq = 1;
+        var assigned = new List<WorkUnit>(units.Count);
+        foreach (var unit in units)
+        {
+            if (unit.AcceptanceItems.Count > 0 && unit.AcceptanceItems.Any(a => string.IsNullOrWhiteSpace(a.Id)))
+            {
+                var filled = unit.AcceptanceItems.Select(a => string.IsNullOrWhiteSpace(a.Id)
+                    ? a with { Id = $"R{nextReq++}" }
+                    : a).ToList();
+                assigned.Add(unit with { AcceptanceItems = filled });
+            }
+            else
+            {
+                assigned.Add(unit);
+            }
+        }
+
+        units = assigned;
         var blueprint = dto.Analysis is not null || dto.Architecture is not null || dto.Decisions is { Count: > 0 } ||
                         units.Any(u => u.Steps.Count > 0 || u.Objective is not null);
         return new Contract
@@ -277,11 +295,13 @@ internal static partial class PlanJson
         public List<string>? Constraints { get; set; }
         public List<string>? EdgeCases { get; set; }
         public List<string>? Requirements { get; set; }
-        public List<string>? Acceptance { get; set; }
-        public List<string>? AcceptanceCriteria { get; set; }
+        public List<JsonElement>? Acceptance { get; set; }
+        public List<JsonElement>? AcceptanceCriteria { get; set; }
         public List<string>? Verification { get; set; }
-        public string? Risk { get; set; }
+        public JsonElement? Risk { get; set; }
+        public List<string>? RiskTags { get; set; }
         public List<string>? SideEffects { get; set; }
+        public List<string>? ShellNeeds { get; set; }
         public List<TestDto>? Tests { get; set; }
 
         public WorkUnit ToUnit()
@@ -304,6 +324,8 @@ internal static partial class PlanJson
             create = create.Select(PlanPaths.Normalize).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
             modify = modify.Select(PlanPaths.Normalize).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
             var steps = Clean(Steps?.Count > 0 ? Steps : ImplementationSteps);
+            var (riskLevel, riskTags) = ParseUnitRisk(Risk, RiskTags);
+            var (acceptanceStrings, acceptanceItems) = ParseAcceptance((Acceptance ?? []).Concat(AcceptanceCriteria ?? []));
             return new WorkUnit
             {
                 Id = Id?.Trim() ?? "",
@@ -322,12 +344,99 @@ internal static partial class PlanJson
                 Constraints = Clean(Constraints),
                 EdgeCases = Clean(EdgeCases),
                 Requirements = Clean(Requirements),
-                Acceptance = Clean((Acceptance ?? []).Concat(AcceptanceCriteria ?? [])),
+                Acceptance = acceptanceStrings,
+                AcceptanceItems = acceptanceItems,
                 Verification = Clean(Verification),
-                Risk = ParseRisk(Risk),
+                Risk = riskLevel,
+                RiskTags = riskTags,
                 SideEffects = Clean(SideEffects),
+                ShellNeeds = Clean(ShellNeeds),
                 Tests = (Tests ?? []).Select(t => new AcceptanceTestFile((t.Path ?? "").Replace('\\', '/').Trim(), t.Content ?? "")).ToList(),
             };
+        }
+
+        private static (UnitRisk Level, List<string> Tags) ParseUnitRisk(JsonElement? risk, List<string>? explicitTags)
+        {
+            var tags = new List<string>();
+            if (explicitTags is not null)
+            {
+                tags.AddRange(explicitTags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(Core.Model.RiskTags.Normalize));
+            }
+
+            var level = UnitRisk.Low;
+            if (risk is { ValueKind: JsonValueKind.String } str)
+            {
+                level = ParseRisk(str.GetString());
+            }
+            else if (risk is { ValueKind: JsonValueKind.Array } arr)
+            {
+                foreach (var item in Strings(arr))
+                {
+                    if (!string.IsNullOrWhiteSpace(item))
+                    {
+                        tags.Add(Core.Model.RiskTags.Normalize(item));
+                    }
+                }
+            }
+
+            tags = tags.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (tags.Count > 0 && level == UnitRisk.Low)
+            {
+                level = tags.Any(t => t is "security" or "money" or "data" or "concurrency")
+                    ? UnitRisk.High
+                    : tags.Contains("logic", StringComparer.OrdinalIgnoreCase)
+                        ? UnitRisk.Medium
+                        : UnitRisk.Low;
+            }
+
+            return (level, tags);
+        }
+
+        private static (List<string> Text, List<AcceptanceCriterion> Items) ParseAcceptance(IEnumerable<JsonElement> raw)
+        {
+            var text = new List<string>();
+            var items = new List<AcceptanceCriterion>();
+            foreach (var elem in raw)
+            {
+                if (elem.ValueKind == JsonValueKind.String)
+                {
+                    var s = elem.GetString()?.Trim();
+                    if (string.IsNullOrWhiteSpace(s))
+                    {
+                        continue;
+                    }
+
+                    var colon = s.IndexOf(':');
+                    if (colon is > 0 and <= 12)
+                    {
+                        var prefix = s[..colon].Trim();
+                        var body = s[(colon + 1)..].Trim();
+                        if (prefix.StartsWith('R') && prefix[1..].All(char.IsDigit) && body.Length > 0)
+                        {
+                            items.Add(new AcceptanceCriterion(prefix, body));
+                            text.Add($"{prefix}: {body}");
+                            continue;
+                        }
+                    }
+
+                    items.Add(new AcceptanceCriterion("", s));
+                    text.Add(s);
+                }
+                else if (elem.ValueKind == JsonValueKind.Object)
+                {
+                    var id = elem.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString()?.Trim() ?? "" : "";
+                    var body = elem.TryGetProperty("text", out var textEl) && textEl.ValueKind == JsonValueKind.String ? textEl.GetString()?.Trim() ?? "" : "";
+                    if (string.IsNullOrWhiteSpace(body))
+                    {
+                        continue;
+                    }
+
+                    items.Add(new AcceptanceCriterion(id, body));
+                    text.Add(string.IsNullOrWhiteSpace(id) ? body : $"{id}: {body}");
+                }
+            }
+
+            return (text.Distinct(StringComparer.Ordinal).ToList(), items);
         }
 
         private static IEnumerable<string> Strings(JsonElement array) =>

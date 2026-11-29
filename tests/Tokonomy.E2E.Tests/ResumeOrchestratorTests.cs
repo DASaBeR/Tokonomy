@@ -338,6 +338,101 @@ public sealed class ResumeOrchestratorTests : IDisposable
         Assert.Equal(RunStatus.Planned, _ledger.GetRun("run-1")!.Status); // untouched
     }
 
+    [Fact]
+    public async Task Resume_while_decision_pending_refuses_until_answered_then_completes_without_rework()
+    {
+        var policy = PolicyWithGate();
+        policy.Escalation.ProtectedPaths = ["secrets.txt"];
+        var first = new FakeExecutor(
+            Do(("app.txt", "feature v2\n")),
+            Do(("DOCS.md", "docs\n"), ("secrets.txt", "x\n")));
+        var paused = await Run(policy, first, null, Strategy.Supervised);
+
+        Assert.Equal(RunStatus.AwaitingDecision, paused.Status);
+        Assert.Equal(2, first.Calls.Count);
+
+        // Simulate a process restart before the user runs `tokonomy decide`.
+        var refused = await Run(policy, new FakeExecutor(Do(("app.txt", "nope\n"))), null, Strategy.Supervised, resume: true);
+        Assert.Equal(RunStatus.Error, refused.Status);
+        Assert.Contains("waiting for decision", refused.Error, StringComparison.Ordinal);
+
+        var pending = Assert.Single(_ledger.ListDecisions("run-1", pendingOnly: true));
+        _ledger.RecordDecisionAnswer(new Tokonomy.Core.Decisions.DecisionAnswer(
+            pending.Decision.Id, "approve",
+            new Tokonomy.Core.Decisions.DecisionSource(Tokonomy.Core.Decisions.DecisionSourceKind.Cli, "decide"),
+            null, DateTimeOffset.UtcNow));
+
+        var second = new FakeExecutor(Do(("unused.txt", "x")));
+        var completed = await Run(policy, second, null, Strategy.Supervised, resume: true);
+
+        Assert.Equal(RunStatus.Pass, completed.Status);
+        Assert.Empty(second.Calls); // U1 stayed committed; U2 patch replayed cleanly
+        Assert.Equal("feature v2\n", _repo.Git("show", $"{completed.Branch}:app.txt"));
+        Assert.Equal("x\n", _repo.Git("show", $"{completed.Branch}:secrets.txt"));
+    }
+
+    [Fact]
+    public async Task Per_unit_shell_needs_require_explicit_approval_and_do_not_leak_to_next_unit()
+    {
+        var contract = new Contract
+        {
+            Task = "Run cmd in U1 only",
+            Units =
+            [
+                new WorkUnit { Id = "U1", Title = "WithShell", Spec = "s", Files = ["app.txt"], ShellNeeds = ["dotnet test"] },
+                new WorkUnit { Id = "U2", Title = "NoShell", Spec = "s", Files = ["DOCS.md"], DependsOn = ["U1"] },
+            ],
+        };
+        var policy = PolicyWithGate();
+        var observedGrants = new List<Tokonomy.Runtime.Executors.ShellGrant>();
+        var executor = new FakeExecutor(Do(("app.txt", "feature v2\n")), Do(("DOCS.md", "docs\n")));
+
+        Tokonomy.Runtime.Executors.ExecutorSession? capturedSession = null;
+        var paused = await new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), session =>
+        {
+            capturedSession = session;
+            return new RecordingGrantExecutor(executor, session, observedGrants);
+        }).RunAsync(new RunRequest
+        {
+            RunId = "run-1", Contract = contract, RepoRoot = _repo.Path, BaseSha = _repo.Head, Policy = policy,
+            ExecutorName = "fake", Executor = new ExecutorDefinition { Cmd = ["claude"], Capabilities = { Headless = true, ReportsTokens = true } },
+            Artifacts = Artifacts,
+        }, null, default);
+
+        Assert.Equal(RunStatus.AwaitingDecision, paused.Status);
+        var pending = Assert.Single(_ledger.ListDecisions("run-1", pendingOnly: true));
+        Assert.Equal(Tokonomy.Core.Decisions.DecisionType.ShellApproval, pending.Decision.Type);
+        _ledger.RecordDecisionAnswer(new Tokonomy.Core.Decisions.DecisionAnswer(
+            pending.Decision.Id, "approve",
+            new Tokonomy.Core.Decisions.DecisionSource(Tokonomy.Core.Decisions.DecisionSourceKind.Cli, "decide"),
+            null, DateTimeOffset.UtcNow));
+
+        var grantsAfterApprove = new List<Tokonomy.Runtime.Executors.ShellGrant>();
+        var done = await new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), session =>
+            new RecordingGrantExecutor(executor, session, grantsAfterApprove)).RunAsync(new RunRequest
+        {
+            RunId = "run-1", Contract = contract, RepoRoot = _repo.Path, BaseSha = _repo.Head, Policy = policy,
+            ExecutorName = "fake", Executor = new ExecutorDefinition { Cmd = ["claude"], Capabilities = { Headless = true, ReportsTokens = true } },
+            Artifacts = Artifacts, Resume = LoadResume(),
+        }, null, default);
+
+        Assert.Equal(RunStatus.Pass, done.Status);
+        Assert.Equal(2, grantsAfterApprove.Count);
+        Assert.Equal(["dotnet test"], grantsAfterApprove[0].Commands);
+        Assert.True(grantsAfterApprove[1].IsNone);
+    }
+
+    private sealed class RecordingGrantExecutor(FakeExecutor inner, Tokonomy.Runtime.Executors.ExecutorSession session, List<Tokonomy.Runtime.Executors.ShellGrant> seen) : IExecutor
+    {
+        public string Name => inner.Name;
+        public ExecutorCapabilities Capabilities => inner.Capabilities;
+        public Task<RunResult> RunAsync(Brief brief, string workdir, string? model, TimeSpan timeout, CancellationToken ct)
+        {
+            seen.Add(session.EffectiveShellGrant);
+            return inner.RunAsync(brief, workdir, model, timeout, ct);
+        }
+    }
+
     private ResumeRequest LoadResumeTolerant()
     {
         PlanState? plan = null;

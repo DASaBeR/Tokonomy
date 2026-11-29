@@ -4,7 +4,9 @@ public enum RunStatus
 {
     Planned,
     Running,
+    AwaitingDecision,
     Pass,
+    PassWithBlocked,
     Fail,
     AbortedBudget,
     Error,
@@ -41,6 +43,7 @@ public sealed record RunRecord
 {
     public required string Id { get; init; }
     public required string Strategy { get; init; }
+    public string? Mode { get; init; }
     public required string TaskId { get; init; }
     public required string Repo { get; init; }
     public string BaseSha { get; init; } = "";
@@ -76,6 +79,11 @@ public static class CallPurposes
     public const string Supervision = "supervision";
     public const string Takeover = "takeover";
     public const string Review = "review";
+    public const string UnitReviewComments = "unit_review_comments";
+    public const string ExtraTests = "extra_tests";
+    public const string Escalation = "escalation";
+    public const string BugFix = "bug_fix";
+    public const string FailureReport = "failure_report";
     public const string Decomposition = "decomposition";
     public const string FinalReview = "final_review";
 }
@@ -124,6 +132,7 @@ public sealed record RunStats
 {
     public int Units { get; init; }
     public int UnitsAccepted { get; init; }
+    public int UnitsBlocked { get; init; }
 
     /// <summary>Accepted units the architect never had to take over (L3).</summary>
     public int UnitsAcceptedWithoutTakeover { get; init; }

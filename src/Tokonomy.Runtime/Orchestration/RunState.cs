@@ -1,3 +1,4 @@
+using Tokonomy.Core.Model;
 using Tokonomy.Core.Takeover;
 
 namespace Tokonomy.Runtime.Orchestration;
@@ -35,7 +36,21 @@ public sealed record RunState
 
     /// <summary>How many times this run was resumed.</summary>
     public int Resumes { get; init; }
+
+    /// <summary>Id of the currently unanswered Pending Decision when <see cref="Phase"/> is <see cref="RunPhases.AwaitingDecision"/>.</summary>
+    public string? PendingDecisionId { get; init; }
+
+    /// <summary>Decision ids already applied/consumed during earlier resumes of this run.</summary>
+    public IReadOnlyList<string> ConsumedDecisions { get; init; } = [];
+
+    /// <summary>Side branches preserved for blocked units or failed fix attempts.</summary>
+    public IReadOnlyList<BlockedUnitRef> BlockedBranches { get; init; } = [];
+
+    /// <summary>Structured comments collected from earlier Review-mode units so --resume keeps brief lessons.</summary>
+    public IReadOnlyList<RecordedReviewComment> ReviewComments { get; init; } = [];
 }
+
+public sealed record RecordedReviewComment(string UnitId, ReviewComment Comment);
 
 public static class RunPhases
 {
@@ -45,6 +60,8 @@ public static class RunPhases
     public const string Review = "review";
     public const string Takeover = "takeover";
     public const string Decomposition = "decomposition";
+    public const string ReviewFindings = "review_findings";
+    public const string AwaitingDecision = "awaiting_decision";
     public const string Finished = "finished";
 }
 

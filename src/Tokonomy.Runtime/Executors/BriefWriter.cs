@@ -24,6 +24,9 @@ public sealed record BriefInput
     /// <summary>Lessons that apply to this unit.</summary>
     public IReadOnlyList<Lesson> Lessons { get; init; } = [];
 
+    /// <summary>Structured review comments from earlier accepted units in Delegate + Review mode.</summary>
+    public IReadOnlyList<(string UnitId, ReviewComment Comment)> ReviewLessons { get; init; } = [];
+
     /// <summary>Ask the worker to write <see cref="WorkerReports.FileName"/> (adaptive supervision reads it).</summary>
     public bool RequestReport { get; init; }
 }
@@ -38,6 +41,109 @@ public static class BriefWriter
 {
     public const int MaxFeedbackChars = 12_000;
     public const int MaxDecisionsWhenUnscoped = 6;
+    public const int MaxReviewLessonsChars = 2_500;
+
+    /// <summary>
+    /// Formats structured comments from earlier units into deduplicated bullet lines capped at
+    /// <see cref="MaxReviewLessonsChars"/>: drops oldest <c>improvement</c> notes first while keeping bugs and risks.
+    /// </summary>
+    public static IReadOnlyList<string> FormatReviewLessons(
+        IReadOnlyList<(string UnitId, ReviewComment Comment)> comments, int maxChars = MaxReviewLessonsChars)
+    {
+        ArgumentNullException.ThrowIfNull(comments);
+        if (comments.Count == 0)
+        {
+            return [];
+        }
+
+        // Deduplicate by normalized (severity, text), retaining the most recent occurrence.
+        var deduped = new List<(int Order, int Priority, string Line)>();
+        var indexByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < comments.Count; i++)
+        {
+            var (unitId, c) = comments[i];
+            if (string.IsNullOrWhiteSpace(c.Text))
+            {
+                continue;
+            }
+
+            var severity = string.IsNullOrWhiteSpace(c.Severity) ? ReviewComment.SeverityImprovement : c.Severity.Trim().ToLowerInvariant();
+            var key = $"{severity}|{CollapseWhitespace(c.Text)}";
+            var loc = string.IsNullOrWhiteSpace(c.File) ? "" : c.Line is { } ln ? $" ({c.File}:{ln})" : $" ({c.File})";
+            var line = $"- [{severity}] {unitId}{loc}: {c.Text.Trim()}";
+            var priority = severity switch
+            {
+                ReviewComment.SeverityBug => 0,
+                ReviewComment.SeverityRisk => 1,
+                ReviewComment.SeverityMissingTest => 2,
+                _ => 3, // improvement drops first
+            };
+
+            if (indexByKey.TryGetValue(key, out var existingIdx))
+            {
+                deduped[existingIdx] = (i, priority, line);
+            }
+            else
+            {
+                indexByKey[key] = deduped.Count;
+                deduped.Add((i, priority, line));
+            }
+        }
+
+        if (deduped.Count == 0)
+        {
+            return [];
+        }
+
+        int TotalLength() => deduped.Sum(x => x.Line.Length + 1);
+        while (deduped.Count > 1 && TotalLength() > maxChars)
+        {
+            // Evict the lowest-priority (largest priority integer), oldest entry first.
+            var dropIdx = 0;
+            for (var i = 1; i < deduped.Count; i++)
+            {
+                if (deduped[i].Priority > deduped[dropIdx].Priority ||
+                    (deduped[i].Priority == deduped[dropIdx].Priority && deduped[i].Order < deduped[dropIdx].Order))
+                {
+                    dropIdx = i;
+                }
+            }
+
+            deduped.RemoveAt(dropIdx);
+        }
+
+        if (deduped.Count == 1 && TotalLength() > maxChars && maxChars > 20)
+        {
+            var only = deduped[0];
+            deduped[0] = only with { Line = only.Line[..(maxChars - 4)] + "..." };
+        }
+
+        return deduped.Select(x => x.Line).ToList();
+    }
+
+    private static string CollapseWhitespace(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        var prevSpace = false;
+        foreach (var ch in text.Trim())
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+                prevSpace = false;
+            }
+        }
+
+        return sb.ToString();
+    }
 
     /// <summary>The original entry point; kept for callers that have no revision, lessons or report.</summary>
     public static Brief Build(
@@ -150,6 +256,20 @@ public static class BriefWriter
             {
                 var enforced = lesson.ForbiddenPattern is null ? "" : " (enforced by an automated check)";
                 sb.AppendLine($"- {lesson.Id}: {lesson.Text}{enforced}");
+            }
+        }
+
+        if (input.ReviewLessons.Count > 0)
+        {
+            var formatted = FormatReviewLessons(input.ReviewLessons);
+            if (formatted.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("## Lessons from earlier reviews");
+                foreach (var line in formatted)
+                {
+                    sb.AppendLine(line);
+                }
             }
         }
 

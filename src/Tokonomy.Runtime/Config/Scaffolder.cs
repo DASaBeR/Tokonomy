@@ -450,6 +450,8 @@ public static class Scaffolder
         # Tokonomy local state. Commit policy.yaml, executors.yaml and prices.yaml; ignore the rest.
         runs/
         tmp/
+        reports/
+        audit/
         ledger.db
         ledger.db-*
         """;

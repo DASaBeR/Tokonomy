@@ -4,6 +4,9 @@ using Tokonomy.Core.Model;
 
 namespace Tokonomy.Llm.Architect;
 
+/// <summary>Result of reviewing one chunk during a multi-chunk final or benchmark review.</summary>
+public sealed record FinalReviewChunkOutcome(int ChunkIndex, IReadOnlyList<string> Files, FinalReview Review);
+
 /// <summary>
 /// Prompt and parser for the final review. The architect sees the task, the rules, what each unit went through and the
 /// combined diff; it answers with a verdict line, a one-sentence summary and, only if needed, a short list of concerns.
@@ -31,12 +34,74 @@ public static partial class ReviewPrompt
         - one concrete problem per line, naming the file
         """;
 
-    public static string Build(Contract contract, string patch, IReadOnlyList<(string Id, string Title, string Status, int Attempts, string Reason)> units)
+    public static string Build(Contract contract, string patch, IReadOnlyList<(string Id, string Title, string Status, int Attempts, string Reason)> units, int maxDiffChars = MaxDiffChars)
     {
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(patch);
         ArgumentNullException.ThrowIfNull(units);
 
+        var sb = BuildHeader(contract, units);
+        sb.AppendLine("# Combined diff (all units)");
+        var shown = patch.Length <= maxDiffChars ? patch.TrimEnd() : patch[..maxDiffChars] + "\n... (diff truncated)";
+        sb.AppendLine(patch.Length == 0 ? "(empty)" : "```diff\n" + shown + "\n```");
+        return sb.ToString();
+    }
+
+    public static string BuildChunk(Contract contract, DiffChunk chunk, IReadOnlyList<(string Id, string Title, string Status, int Attempts, string Reason)> units)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(chunk);
+        ArgumentNullException.ThrowIfNull(units);
+
+        var sb = BuildHeader(contract, units);
+        sb.AppendLine($"# Combined diff chunk {chunk.Index} of {chunk.Total} ({string.Join(", ", chunk.Files)})");
+        sb.AppendLine("```diff");
+        sb.AppendLine(chunk.Patch.TrimEnd());
+        sb.AppendLine("```");
+        return sb.ToString();
+    }
+
+    public static string BuildMerge(
+        Contract contract,
+        IReadOnlyList<FinalReviewChunkOutcome> chunkReviews,
+        IReadOnlyList<(string Id, string Title, string Status, int Attempts, string Reason)> units,
+        ReviewCoverage coverage)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(chunkReviews);
+        ArgumentNullException.ThrowIfNull(units);
+        ArgumentNullException.ThrowIfNull(coverage);
+
+        var sb = BuildHeader(contract, units);
+        sb.AppendLine($"# Per-chunk review results ({chunkReviews.Count} chunk(s), {coverage.ReviewedFiles.Count} file(s) reviewed)");
+        sb.AppendLine("Synthesize the per-chunk reviews below into one final verdict, summary, and concern list. Answer in the exact VERDICT/SUMMARY/CONCERNS form.");
+        sb.AppendLine();
+        foreach (var chunk in chunkReviews)
+        {
+            var files = chunk.Files.Count > 0 ? string.Join(", ", chunk.Files) : "(raw)";
+            sb.AppendLine($"## Chunk {chunk.ChunkIndex} ({files}) -> {chunk.Review.Verdict}: {chunk.Review.Summary}");
+            foreach (var concern in chunk.Review.Concerns)
+            {
+                sb.AppendLine($"- {concern}");
+            }
+
+            sb.AppendLine();
+        }
+
+        if (coverage.UnreviewedFiles.Count > 0)
+        {
+            sb.AppendLine("# Unreviewed files");
+            foreach (var missing in coverage.UnreviewedFiles)
+            {
+                sb.AppendLine($"- {missing.Path}: {missing.Reason}");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static StringBuilder BuildHeader(Contract contract, IReadOnlyList<(string Id, string Title, string Status, int Attempts, string Reason)> units)
+    {
         var sb = new StringBuilder();
         sb.AppendLine("# Overall task").AppendLine(contract.Task.Trim()).AppendLine();
         sb.AppendLine("# Project rules");
@@ -45,10 +110,7 @@ public static partial class ReviewPrompt
         AppendList(sb, contract.DontList);
         sb.AppendLine("# How each unit went");
         AppendList(sb, units.Select(u => $"{u.Id} {u.Title}: {u.Status} after {u.Attempts} attempt(s) ({u.Reason})"));
-        sb.AppendLine("# Combined diff (all units)");
-        var shown = patch.Length <= MaxDiffChars ? patch.TrimEnd() : patch[..MaxDiffChars] + "\n... (diff truncated)";
-        sb.AppendLine(patch.Length == 0 ? "(empty)" : "```diff\n" + shown + "\n```");
-        return sb.ToString();
+        return sb;
     }
 
     public static FinalReview Parse(string response, string model)

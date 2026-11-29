@@ -1,9 +1,11 @@
 using Tokonomy.Core.Abstractions;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Planning;
 using Tokonomy.Core.Supervision;
 using Tokonomy.Core.Takeover;
 using Tokonomy.Llm.Architect;
+using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Git;
 using Tokonomy.Runtime.Takeover;
@@ -40,7 +42,7 @@ public sealed partial class RunOrchestrator
     private sealed record Step(StepKind Kind, string Note = "", string? Feedback = null);
 
     /// <summary>What the orchestrator tracks about one unit across attempts and interventions.</summary>
-    private sealed class UnitTrack
+    internal sealed class UnitTrack
     {
         public int Interventions { get; set; }
         public bool InstructionCorrectionUsed { get; set; }
@@ -50,12 +52,15 @@ public sealed partial class RunOrchestrator
         public List<string> Notes { get; } = [];
     }
 
-    private sealed class RunContext
+    internal sealed class RunContext
     {
         public required RunRequest Request { get; init; }
         public required RunWorkspace Workspace { get; init; }
         public required WorkspaceWatch Watch { get; init; }
         public required IExecutor Executor { get; init; }
+        public required IExecutor StrongExecutor { get; init; }
+        public Mode? Mode { get; init; }
+        public required RunReports Reports { get; init; }
         public required GateSession Gates { get; init; }
         public required Dictionary<string, Tokonomy.Runtime.Gates.GateRun> Baseline { get; init; }
         public required PlanManager Plan { get; init; }
@@ -76,6 +81,15 @@ public sealed partial class RunOrchestrator
 
         public int Resumes { get; set; }
         public string? RecoveryError { get; set; }
+        public string? PendingDecisionId { get; set; }
+        public List<string> ConsumedDecisions { get; } = [];
+        public IReadOnlyList<PendingDecisionRecord> AnsweredDecisions { get; set; } = [];
+        public List<BlockedUnitRef> BlockedBranches { get; } = [];
+        public List<RecordedReviewComment> ReviewComments { get; } = [];
+        public Dictionary<string, (string? ReviewReport, string? FailureReport, string? ExtraTestsReport)> UnitReportPaths { get; } = new(StringComparer.Ordinal);
+        public ReviewSummaryReport? ReviewSummary { get; set; }
+        public required DecisionAuditLog Audit { get; init; }
+        public int DecisionSequence { get; set; }
 
         /// <summary>Adaptive supervision needs escalation and gates: without gates nothing verifies an architect edit.</summary>
         public bool Adaptive => Request.AdaptiveSupervision && Request.AllowEscalation && Request.UseGates;
@@ -342,9 +356,44 @@ public sealed partial class RunOrchestrator
             return new Step(StepKind.Proceed);
         }
 
+        var chunkPlan = DiffChunker.Chunk(diff.Patch, policy.Review.MaxChunkChars);
+        var allPaths = chunkPlan.Files.Select(f => f.Path).ToList();
+
+        if (chunkPlan.Chunks.Count > policy.Review.MaxChunksPerReview ||
+            (chunkPlan.Chunks.Count == 0 && chunkPlan.PreExcluded.Count > 0))
+        {
+            var reason = chunkPlan.Chunks.Count > policy.Review.MaxChunksPerReview
+                ? $"diff requires {chunkPlan.Chunks.Count} chunks (max_chunks_per_review is {policy.Review.MaxChunksPerReview})"
+                : "every changed file exceeded the single-chunk size ceiling";
+            var coverage = chunkPlan.UnreviewedAll(reason);
+            var splitReview = new UnitReview(
+                UnitReviewVerdict.SplitRecommended,
+                $"{reason}; full review skipped",
+                [],
+                ArchitectModel(request),
+                coverage);
+            Record(splitReview);
+            if (!architectChange && CanDecompose(ctx, unit))
+            {
+                var splitDecision = new Decision(DecisionKind.Split, reason);
+                if (await DecomposeAsync(ctx, unit, splitDecision, diff, gateResults, unitStart, ct) is { } splitNote)
+                {
+                    return new Step(StepKind.Replaced, splitNote);
+                }
+            }
+
+            if (policy.Review.OnUnavailable == Tokonomy.Core.Config.ReviewConfig.OnUnavailableFail)
+            {
+                return new Step(StepKind.Failed, $"unit diff is too large to review ({reason})");
+            }
+
+            ctx.Observer.Warning($"Review of {unit.Id} skipped ({reason}); accepted on the gates.");
+            return new Step(StepKind.Proceed);
+        }
+
         if (ctx.Budget.Exhausted)
         {
-            return Unavailable("budget exhausted");
+            return Unavailable("budget exhausted", chunkPlan.UnreviewedAll("budget exhausted"));
         }
 
         var model = architectChange && !string.IsNullOrWhiteSpace(policy.Review.ArchitectReviewModel) ? policy.Review.ArchitectReviewModel : ArchitectModel(request);
@@ -354,30 +403,93 @@ public sealed partial class RunOrchestrator
         }
 
         SaveRunState(ctx, RunPhases.Review, unit.Id, unitStart);
-        ctx.Observer.Stage($"Review: the architect ({model}) checks {unit.Id} ({why})");
+        ctx.Observer.Stage(chunkPlan.Chunks.Count <= 1
+            ? $"Review: the architect ({model}) checks {unit.Id} ({why})"
+            : $"Review: the architect ({model}) checks {unit.Id} across {chunkPlan.Chunks.Count} chunks ({why})");
+
+        var baseInput = new UnitReviewInput
+        {
+            Plan = ctx.Plan.Current,
+            Revision = ctx.Plan.Revision,
+            Unit = unit,
+            Diff = diff.Patch,
+            Why = why,
+            Deviations = deviation.Describe().ToList(),
+            Gates = gateResults.Select(g => $"{g.Gate}: {g.Status}").ToList(),
+            Report = report,
+            Lessons = ctx.Plan.LessonsFor(unit.Id),
+        };
+
         UnitReviewReply reply;
-        try
+        if (chunkPlan.Chunks.Count <= 1 && chunkPlan.PreExcluded.Count == 0)
         {
-            var prompt = UnitReviewPrompt.Build(new UnitReviewInput
+            try
             {
-                Plan = ctx.Plan.Current,
-                Revision = ctx.Plan.Revision,
-                Unit = unit,
-                Diff = diff.Patch,
-                Why = why,
-                Deviations = deviation.Describe().ToList(),
-                Gates = gateResults.Select(g => $"{g.Gate}: {g.Status}").ToList(),
-                Report = report,
-                Lessons = ctx.Plan.LessonsFor(unit.Id),
-            });
-            var response = await CallArchitectAsync(request, unit.Id, CallPurposes.Review, new ProviderRequest(model, UnitReviewPrompt.System, prompt, JsonOutput: true), ct);
-            RecordArchitectCall(request, unit.Id, response, ctx.Budget, CallPurposes.Review);
-            request.Artifacts.WriteLog($"{unit.Id}-review{track.ReviewRequests + 1}.reply.md", response.Text);
-            reply = UnitReviewPrompt.Parse(response.Text, response.Model, unit.Id);
+                var singleBudget = chunkPlan.Chunks.Count == 1
+                    ? Math.Max(policy.Review.MaxChunkChars, chunkPlan.Chunks[0].Chars)
+                    : policy.Review.MaxChunkChars;
+                var prompt = UnitReviewPrompt.Build(baseInput, singleBudget);
+                var response = await CallArchitectAsync(request, unit.Id, CallPurposes.Review, new ProviderRequest(model, UnitReviewPrompt.System, prompt, JsonOutput: true), ct);
+                RecordArchitectCall(request, unit.Id, response, ctx.Budget, CallPurposes.Review);
+                request.Artifacts.WriteLog($"{unit.Id}-review{track.ReviewRequests + 1}.reply.md", response.Text);
+                reply = UnitReviewPrompt.Parse(response.Text, response.Model, unit.Id);
+                var cov = new ReviewCoverage(allPaths, [], chunkPlan.Chunks.Count, Truncated: false);
+                reply = reply with { Review = reply.Review with { Coverage = cov } };
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+            {
+                return Unavailable($"the architect call failed: {ex.Message}", chunkPlan.UnreviewedAll($"architect call failed: {ex.Message}"));
+            }
         }
-        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+        else
         {
-            return Unavailable($"the architect call failed: {ex.Message}");
+            var chunkOutcomes = new List<UnitReviewChunkOutcome>(chunkPlan.Chunks.Count);
+            var reviewedFiles = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var chunk in chunkPlan.Chunks)
+            {
+                if (ctx.Budget.Exhausted)
+                {
+                    return Unavailable("budget exhausted", chunkPlan.BuildCoverage(reviewedFiles, "budget exhausted"));
+                }
+
+                try
+                {
+                    var chunkPrompt = UnitReviewPrompt.BuildChunk(baseInput, chunk);
+                    var response = await CallArchitectAsync(request, unit.Id, CallPurposes.Review, new ProviderRequest(model, UnitReviewPrompt.System, chunkPrompt, JsonOutput: true), ct);
+                    RecordArchitectCall(request, unit.Id, response, ctx.Budget, CallPurposes.Review);
+                    request.Artifacts.WriteLog($"{unit.Id}-review{track.ReviewRequests + 1}-c{chunk.Index}.reply.md", response.Text);
+                    var parsed = UnitReviewPrompt.Parse(response.Text, response.Model, unit.Id);
+                    chunkOutcomes.Add(new UnitReviewChunkOutcome(chunk.Index, chunk.Files, parsed.Review));
+                    foreach (var f in chunk.Files)
+                    {
+                        reviewedFiles.Add(f);
+                    }
+                }
+                catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+                {
+                    return Unavailable($"the architect call failed: {ex.Message}", chunkPlan.BuildCoverage(reviewedFiles, $"architect call failed: {ex.Message}"));
+                }
+            }
+
+            if (ctx.Budget.Exhausted)
+            {
+                return Unavailable("budget exhausted", chunkPlan.BuildCoverage(reviewedFiles, "budget exhausted before merge"));
+            }
+
+            var coverage = chunkPlan.BuildCoverage(reviewedFiles, "excluded before chunking");
+            try
+            {
+                var mergePrompt = UnitReviewPrompt.BuildMerge(baseInput, chunkOutcomes, coverage);
+                var mergeResponse = await CallArchitectAsync(request, unit.Id, CallPurposes.Review, new ProviderRequest(model, UnitReviewPrompt.System, mergePrompt, JsonOutput: true), ct);
+                RecordArchitectCall(request, unit.Id, mergeResponse, ctx.Budget, CallPurposes.Review);
+                request.Artifacts.WriteLog($"{unit.Id}-review{track.ReviewRequests + 1}.reply.md", mergeResponse.Text);
+                reply = UnitReviewPrompt.Parse(mergeResponse.Text, mergeResponse.Model, unit.Id);
+                reply = reply with { Review = reply.Review with { Coverage = coverage } };
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or System.ClientModel.ClientResultException)
+            {
+                return Unavailable($"the architect merge call failed: {ex.Message}", coverage with { Truncated = true });
+            }
         }
 
         var review = reply.Review;
@@ -404,7 +516,15 @@ public sealed partial class RunOrchestrator
             case UnitReviewVerdict.Approve or UnitReviewVerdict.ApproveWithWarnings:
                 return new Step(StepKind.Proceed);
             case UnitReviewVerdict.Unavailable:
-                return Unavailable(review.Summary);
+                return Unavailable(review.Summary, review.Coverage);
+            case UnitReviewVerdict.SplitRecommended:
+                if (!architectChange && CanDecompose(ctx, unit) &&
+                    await DecomposeAsync(ctx, unit, new Decision(DecisionKind.Split, review.Summary), diff, gateResults, unitStart, ct) is { } note)
+                {
+                    return new Step(StepKind.Replaced, note);
+                }
+
+                return Unavailable(review.Summary, review.Coverage);
             case UnitReviewVerdict.Blocked:
                 return new Step(StepKind.Failed, $"the architectural review blocked the unit: {review.Summary} {Findings(review)}".Trim());
             case UnitReviewVerdict.HumanDecisionRequired:
@@ -444,9 +564,9 @@ public sealed partial class RunOrchestrator
             gateResults, deviation, unitStart, review.Findings, ct);
         return step.Kind == StepKind.Proceed ? new Step(StepKind.Proceed) : step;
 
-        Step Unavailable(string detail)
+        Step Unavailable(string detail, ReviewCoverage? coverage = null)
         {
-            var unavailable = new UnitReview(UnitReviewVerdict.Unavailable, detail, [], ArchitectModel(request));
+            var unavailable = new UnitReview(UnitReviewVerdict.Unavailable, detail, [], ArchitectModel(request), coverage);
             Record(unavailable);
             if (policy.Review.OnUnavailable == Tokonomy.Core.Config.ReviewConfig.OnUnavailableFail)
             {
@@ -461,7 +581,14 @@ public sealed partial class RunOrchestrator
         {
             track.Review = r.Verdict;
             ledger.RecordUnitReview(new UnitReviewRecord(request.RunId, unit.Id, _clock.UtcNow, r.Verdict, r.Summary, why, r.Findings));
-            request.Artifacts.Append("unit_review", new { unit = unit.Id, verdict = r.Verdict.ToString(), r.Summary, why, findings = r.Findings });
+            ledger.RecordEvent(request.RunId, _clock.UtcNow, "review_coverage", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                kind = "unit_review",
+                unit = unit.Id,
+                verdict = r.Verdict.ToString(),
+                coverage = r.Coverage,
+            }, RunArtifacts.JsonOptions));
+            request.Artifacts.Append("unit_review", new { unit = unit.Id, verdict = r.Verdict.ToString(), r.Summary, why, findings = r.Findings, coverage = r.Coverage });
             ctx.Observer.ReviewFinished(unit, r, why);
         }
     }
@@ -603,6 +730,10 @@ public sealed partial class RunOrchestrator
             Splits = ctx.Splits,
             Updated = _clock.UtcNow,
             Resumes = ctx.Resumes,
+            PendingDecisionId = ctx.PendingDecisionId,
+            ConsumedDecisions = ctx.ConsumedDecisions.ToList(),
+            BlockedBranches = ctx.BlockedBranches.ToList(),
+            ReviewComments = ctx.ReviewComments.ToList(),
         });
 
     /// <summary>
@@ -621,6 +752,10 @@ public sealed partial class RunOrchestrator
         ctx.Resumes = run.Resumes + 1;
         ctx.History = recovery.History;
         ctx.TestsCommitted = recovery.TestsCommitted;
+        ctx.ConsumedDecisions.AddRange(run.ConsumedDecisions);
+        ctx.AnsweredDecisions = recovery.AnsweredDecisions;
+        ctx.BlockedBranches.AddRange(run.BlockedBranches);
+        ctx.ReviewComments.AddRange(run.ReviewComments);
         var accepted = ContractValidator.Order(ctx.Plan.Current).Where(u => ctx.Plan.ProgressOf(u.Id) == UnitProgress.Accepted).ToList();
         ctx.Completed.AddRange(accepted);
         if (ctx.Gates.Acceptance is { } acceptanceFiles)

@@ -20,10 +20,13 @@ public sealed class PlanSettings : CommonSettings
     [Description("Task description for the architect.")]
     public string Task { get; init; } = "";
 
+    [CommandOption("-m|--mode <MODE>")]
+    [Description("Execution mode: solo, review (default), or supervise.")]
+    public string? Mode { get; init; }
+
     [CommandOption("-s|--strategy <ID>")]
-    [Description("1, 1b, 2, 3, 4 (default: plan + gates + takeover) or 5 (adaptive supervision and review, opt-in). Strategies 1, 1b and 2 skip the architect and use the task as a single unit.")]
-    [DefaultValue("4")]
-    public string Strategy { get; init; } = "4";
+    [Description("Legacy strategy id (1, 1b, 2, 3, 4, 5) for benchmarks; prefer --mode.")]
+    public string? Strategy { get; init; }
 
     [CommandOption("--no-questions")]
     [Description("Never let the architect ask clarifying questions; it plans with its own assumptions.")]
@@ -70,19 +73,58 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
     internal async Task<(int Exit, string? RunId, PlannedTask? Planned)> PlanCoreAsync(
         Tokonomy.Runtime.Config.TokonomyConfig config, PlanSettings settings, CancellationToken cancellationToken)
     {
+        ExecutionMode? chosenMode = null;
         Strategy strategy;
-        try
+        if (!string.IsNullOrWhiteSpace(settings.Strategy))
         {
-            strategy = Strategy.Parse(settings.Strategy);
+            try
+            {
+                strategy = Strategy.Parse(settings.Strategy);
+            }
+            catch (ArgumentException ex)
+            {
+                Output.Error(console, ex.Message);
+                return (ExitCodes.Usage, null, null);
+            }
         }
-        catch (ArgumentException ex)
+        else
         {
-            Output.Error(console, ex.Message);
-            return (ExitCodes.Usage, null, null);
+            ExecutionMode defaultMode;
+            try
+            {
+                defaultMode = ExecutionModes.Parse(config.Policy.DefaultMode);
+            }
+            catch (ArgumentException ex)
+            {
+                Output.Error(console, ex.Message);
+                return (ExitCodes.ConfigError, null, null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(settings.Mode))
+            {
+                if (!ExecutionModes.TryParse(settings.Mode, out var parsedMode))
+                {
+                    Output.Error(console, $"--mode must be 'solo', 'review', or 'supervise' (got '{settings.Mode}').");
+                    return (ExitCodes.Usage, null, null);
+                }
+
+                chosenMode = parsedMode;
+            }
+            else if (!settings.Json && !settings.NoQuestions && Ui.IsInteractive(console))
+            {
+                chosenMode = Ui.AskMode(console, defaultMode);
+            }
+            else
+            {
+                chosenMode = defaultMode;
+            }
+
+            strategy = Strategy.Default;
         }
 
+        var workerIsStrong = chosenMode is { } cm ? Tokonomy.Runtime.Orchestration.Mode.For(cm).WorkerIsStrong : strategy.WorkerIsStrong;
         var models = config.Policy.Models;
-        if (string.IsNullOrWhiteSpace(models.Architect) || (!strategy.WorkerIsStrong && string.IsNullOrWhiteSpace(models.Worker)))
+        if (string.IsNullOrWhiteSpace(models.Architect) || (!workerIsStrong && string.IsNullOrWhiteSpace(models.Worker)))
         {
             Output.Error(console, "Set models.architect and models.worker in policy.yaml first (or run `tokonomy init --force` to redo the setup).");
             return (ExitCodes.ConfigError, null, null);
@@ -110,7 +152,8 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         ledger.StartRun(new RunRecord
         {
             Id = runId,
-            Strategy = strategy.Id,
+            Strategy = chosenMode?.ToWire() ?? strategy.Id,
+            Mode = chosenMode?.ToWire(),
             TaskId = Slug(settings.Task),
             Repo = config.RepoRoot,
             BaseSha = baseSha,
@@ -152,7 +195,8 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         {
             RunId = runId,
             Task = settings.Task,
-            Strategy = strategy.Id,
+            Strategy = chosenMode?.ToWire() ?? strategy.Id,
+            Mode = chosenMode?.ToWire(),
             BaseSha = baseSha,
             Created = DateTimeOffset.UtcNow,
             Contract = planned.Contract,
@@ -165,7 +209,8 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
             Output.Json(console, new
             {
                 run_id = runId,
-                strategy = strategy.Id,
+                mode = chosenMode?.ToWire(),
+                strategy = chosenMode?.ToWire() ?? strategy.Id,
                 base_sha = baseSha,
                 architect_usd = planned.ArchitectUsd,
                 cost_by_purpose = planned.CostByPurpose,

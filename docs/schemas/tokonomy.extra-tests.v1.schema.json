@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tokonomy.dev/schemas/tokonomy.extra-tests.v1.schema.json",
+  "title": "Tokonomy Supervise Extra Edge-Case Tests Report v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "run_id", "unit_id", "policy", "ran", "accepted", "dropped", "gates"],
+  "properties": {
+    "schema": { "const": "tokonomy.extra-tests/1" },
+    "run_id": { "type": "string" },
+    "unit_id": { "type": "string" },
+    "policy": { "enum": ["every_unit", "risky_units", "none"] },
+    "ran": { "type": "boolean" },
+    "model": { "type": "string" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "accepted": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "requirement", "behavior", "path"],
+        "properties": {
+          "name": { "type": "string" },
+          "requirement": { "type": "string" },
+          "behavior": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      }
+    },
+    "dropped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "behavior", "reason"],
+        "properties": {
+          "name": { "type": "string" },
+          "behavior": { "type": "string" },
+          "cited_requirement": { "type": ["string", "null"] },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "gates": { "type": "array" }
+  }
+}

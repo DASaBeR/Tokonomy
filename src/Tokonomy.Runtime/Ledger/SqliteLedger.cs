@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 
 namespace Tokonomy.Runtime.Ledger;
@@ -21,6 +22,10 @@ public interface ILedger
     void RecordIntervention(InterventionRecord intervention);
     void RecordPlanRevision(string runId, Tokonomy.Core.Planning.PlanRevision revision);
     void RecordUnitReview(UnitReviewRecord review);
+    void RecordPendingDecision(PendingDecision decision);
+    void RecordDecisionAnswer(DecisionAnswer answer);
+    PendingDecisionRecord? GetDecision(string decisionId);
+    IReadOnlyList<PendingDecisionRecord> ListDecisions(string? runId = null, bool pendingOnly = false);
     RunStats GetStats(string runId);
     IReadOnlyList<AttemptRecord> ListAttempts(string runId);
     IReadOnlyList<InterventionRecord> ListInterventions(string runId);
@@ -31,6 +36,9 @@ public interface ILedger
 
     /// <summary>Tokens the run's calls reported, by role, leaving out calls whose purpose is in <paramref name="excludedPurposes"/>.</summary>
     TokenUse GetTokenUse(string runId, IReadOnlyCollection<string> excludedPurposes);
+
+    /// <summary>Recorded spend attributed to one unit in a run (model calls recorded with that unit id).</summary>
+    decimal GetUnitSpend(string runId, string unitId);
 }
 
 /// <summary>
@@ -171,6 +179,34 @@ public sealed class SqliteLedger : ILedger, IDisposable
         """
         ALTER TABLE gate_results ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
         """,
+        // v5: resumable Pending Decisions and answers.
+        """
+        CREATE TABLE decisions(
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(id),
+            unit_id TEXT,
+            type TEXT NOT NULL,
+            context TEXT NOT NULL,
+            options_json TEXT NOT NULL,
+            default_option_id TEXT,
+            security_sensitive INTEGER NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created TEXT NOT NULL
+        );
+        CREATE INDEX ix_decisions_run ON decisions(run_id);
+        CREATE TABLE decision_answers(
+            decision_id TEXT PRIMARY KEY REFERENCES decisions(id),
+            option_id TEXT NOT NULL,
+            source_kind TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            detail TEXT,
+            answered TEXT NOT NULL
+        );
+        """,
+        // v6: execution mode column on runs (nullable so legacy rows keep strategy).
+        """
+        ALTER TABLE runs ADD COLUMN mode TEXT;
+        """,
     ];
 
     private readonly SqliteConnection _connection;
@@ -195,8 +231,8 @@ public sealed class SqliteLedger : ILedger, IDisposable
     {
         ArgumentNullException.ThrowIfNull(run);
         Execute(
-            "INSERT INTO runs(id, strategy, task_id, repo, base_sha, status, started, cost_source) VALUES($id, $s, $t, $r, $b, $st, $start, $cs)",
-            ("$id", run.Id), ("$s", run.Strategy), ("$t", run.TaskId), ("$r", run.Repo), ("$b", run.BaseSha),
+            "INSERT INTO runs(id, strategy, mode, task_id, repo, base_sha, status, started, cost_source) VALUES($id, $s, $m, $t, $r, $b, $st, $start, $cs)",
+            ("$id", run.Id), ("$s", run.Strategy), ("$m", run.Mode), ("$t", run.TaskId), ("$r", run.Repo), ("$b", run.BaseSha),
             ("$st", run.Status.ToString()), ("$start", Iso(run.Started)), ("$cs", run.CostSource.ToString()));
     }
 
@@ -417,10 +453,126 @@ public sealed class SqliteLedger : ILedger, IDisposable
             ("$w", review.Why), ("$f", JsonSerializer.Serialize(review.Findings)));
     }
 
+    public void RecordPendingDecision(PendingDecision decision)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        Execute(
+            """
+            INSERT INTO decisions(id, run_id, unit_id, type, context, options_json, default_option_id, security_sensitive, metadata_json, created)
+            VALUES($id, $r, $u, $t, $c, $o, $def, $sec, $meta, $cr)
+            ON CONFLICT(id) DO UPDATE SET
+                unit_id = excluded.unit_id,
+                type = excluded.type,
+                context = excluded.context,
+                options_json = excluded.options_json,
+                default_option_id = excluded.default_option_id,
+                security_sensitive = excluded.security_sensitive,
+                metadata_json = excluded.metadata_json
+            """,
+            ("$id", decision.Id),
+            ("$r", decision.RunId),
+            ("$u", decision.UnitId),
+            ("$t", decision.Type.ToString()),
+            ("$c", decision.Context),
+            ("$o", JsonSerializer.Serialize(decision.Options)),
+            ("$def", decision.DefaultOptionId),
+            ("$sec", decision.SecuritySensitive ? 1 : 0),
+            ("$meta", JsonSerializer.Serialize(decision.Metadata ?? new Dictionary<string, string>())),
+            ("$cr", Iso(decision.Created)));
+    }
+
+    public void RecordDecisionAnswer(DecisionAnswer answer)
+    {
+        ArgumentNullException.ThrowIfNull(answer);
+        Execute(
+            """
+            INSERT INTO decision_answers(decision_id, option_id, source_kind, source_name, detail, answered)
+            VALUES($id, $opt, $sk, $sn, $det, $ans)
+            ON CONFLICT(decision_id) DO UPDATE SET
+                option_id = excluded.option_id,
+                source_kind = excluded.source_kind,
+                source_name = excluded.source_name,
+                detail = excluded.detail,
+                answered = excluded.answered
+            """,
+            ("$id", answer.DecisionId),
+            ("$opt", answer.OptionId),
+            ("$sk", answer.Source.Kind.ToString()),
+            ("$sn", answer.Source.Name),
+            ("$det", answer.Detail),
+            ("$ans", Iso(answer.Answered)));
+    }
+
+    public PendingDecisionRecord? GetDecision(string decisionId) =>
+        QueryDecisions("WHERE d.id = $id", ("$id", decisionId)).FirstOrDefault();
+
+    public IReadOnlyList<PendingDecisionRecord> ListDecisions(string? runId = null, bool pendingOnly = false)
+    {
+        var clauses = new List<string>();
+        var args = new List<(string, object?)>();
+        if (!string.IsNullOrWhiteSpace(runId))
+        {
+            clauses.Add("d.run_id = $r");
+            args.Add(("$r", runId));
+        }
+
+        if (pendingOnly)
+        {
+            clauses.Add("a.decision_id IS NULL");
+        }
+
+        var where = clauses.Count == 0 ? "" : "WHERE " + string.Join(" AND ", clauses);
+        return QueryDecisions(where, [.. args]);
+    }
+
+    private List<PendingDecisionRecord> QueryDecisions(string where, params (string, object?)[] args)
+    {
+        using var cmd = Command(
+            $"""
+            SELECT d.id, d.run_id, d.unit_id, d.type, d.context, d.options_json, d.default_option_id, d.security_sensitive, d.metadata_json, d.created,
+                   a.option_id, a.source_kind, a.source_name, a.detail, a.answered
+            FROM decisions d
+            LEFT JOIN decision_answers a ON a.decision_id = d.id
+            {where}
+            ORDER BY d.created ASC, d.id ASC
+            """,
+            args);
+        using var reader = cmd.ExecuteReader();
+        var list = new List<PendingDecisionRecord>();
+        while (reader.Read())
+        {
+            var options = JsonSerializer.Deserialize<List<DecisionOption>>(reader.GetString(5)) ?? [];
+            var metadata = JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(8)) ?? [];
+            var decision = new PendingDecision(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                Enum.Parse<DecisionType>(reader.GetString(3)),
+                reader.GetString(4),
+                options,
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetInt32(7) == 1,
+                DateTimeOffset.Parse(reader.GetString(9), CultureInfo.InvariantCulture),
+                metadata);
+            DecisionAnswer? answer = reader.IsDBNull(10)
+                ? null
+                : new DecisionAnswer(
+                    decision.Id,
+                    reader.GetString(10),
+                    new DecisionSource(Enum.Parse<DecisionSourceKind>(reader.GetString(11)), reader.GetString(12)),
+                    reader.IsDBNull(13) ? null : reader.GetString(13),
+                    DateTimeOffset.Parse(reader.GetString(14), CultureInfo.InvariantCulture));
+            list.Add(new PendingDecisionRecord(decision, answer));
+        }
+
+        return list;
+    }
+
     public RunStats GetStats(string runId)
     {
         long Count(string sql) => Convert.ToInt64(ScalarWith(sql, ("$id", runId)) ?? 0L, CultureInfo.InvariantCulture);
         var accepted = (int)Count("SELECT COUNT(*) FROM units WHERE run_id = $id AND status = 'accepted'");
+        var blocked = (int)Count("SELECT COUNT(*) FROM units WHERE run_id = $id AND status = 'blocked'");
         var workerAttempts = (int)Count("SELECT COUNT(*) FROM attempts WHERE run_id = $id AND executor <> 'architect'");
         var unitsTried = (int)Count("SELECT COUNT(DISTINCT unit_id) FROM attempts WHERE run_id = $id AND executor <> 'architect'");
         var takenOverUnits = (int)Count("SELECT COUNT(DISTINCT unit_id) FROM attempts WHERE run_id = $id AND executor = 'architect' AND reason LIKE 'takeover%' AND decision = 'Accept'");
@@ -502,6 +654,7 @@ public sealed class SqliteLedger : ILedger, IDisposable
             JudgeConcerns = concerns,
             Units = (int)Count("SELECT COUNT(*) FROM units WHERE run_id = $id"),
             UnitsAccepted = accepted,
+            UnitsBlocked = blocked,
             UnitsAcceptedWithoutTakeover = Math.Max(0, accepted - takenOverUnits),
             WorkerAttempts = workerAttempts,
             WorkerRetries = Math.Max(0, workerAttempts - unitsTried),
@@ -605,6 +758,9 @@ public sealed class SqliteLedger : ILedger, IDisposable
 
     public RunRecord? GetRun(string runId) => QueryRuns("WHERE r.id = $id", 1, ("$id", runId)) is [var run, ..] ? run : null;
 
+    public decimal GetUnitSpend(string runId, string unitId) =>
+        FromMicros(Convert.ToInt64(ScalarWith("SELECT COALESCE(SUM(usd_micros), 0) FROM llm_calls WHERE run_id = $r AND unit_id = $u", ("$r", runId), ("$u", unitId)) ?? 0L, CultureInfo.InvariantCulture));
+
     public IReadOnlyList<RunRecord> ListRuns(int limit) => QueryRuns("", limit);
 
     public RunSummary? GetSummary(string runId)
@@ -670,7 +826,7 @@ public sealed class SqliteLedger : ILedger, IDisposable
         using var cmd = Command(
             $"""
             SELECT r.id, r.strategy, r.task_id, r.repo, r.base_sha, r.status, r.started, r.ended, r.cost_source,
-                   COALESCE((SELECT SUM(usd_micros) FROM llm_calls c WHERE c.run_id = r.id), 0)
+                   COALESCE((SELECT SUM(usd_micros) FROM llm_calls c WHERE c.run_id = r.id), 0), r.mode
             FROM runs r {where} ORDER BY r.started DESC LIMIT $limit
             """,
             [.. args, ("$limit", limit)]);
@@ -682,6 +838,7 @@ public sealed class SqliteLedger : ILedger, IDisposable
             {
                 Id = reader.GetString(0),
                 Strategy = reader.GetString(1),
+                Mode = reader.IsDBNull(10) ? null : reader.GetString(10),
                 TaskId = reader.GetString(2),
                 Repo = reader.GetString(3),
                 BaseSha = reader.GetString(4),

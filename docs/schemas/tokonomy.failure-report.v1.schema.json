@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tokonomy.dev/schemas/tokonomy.failure-report.v1.schema.json",
+  "title": "Tokonomy Blocked Unit Failure Report v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "run_id", "unit_id", "narrative", "facts"],
+  "properties": {
+    "schema": { "const": "tokonomy.failure-report/1" },
+    "run_id": { "type": "string" },
+    "unit_id": { "type": "string" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "narrative": {
+      "type": "object",
+      "required": ["written_by", "deliverable", "implemented", "missing", "failed_gates", "tried", "failure_location", "root_cause", "recommended_next_steps", "downstream_consequences"],
+      "properties": {
+        "written_by": { "type": "string" },
+        "deliverable": { "type": "string" },
+        "implemented": { "type": "string" },
+        "missing": { "type": "string" },
+        "failed_gates": { "type": "array", "items": { "type": "string" } },
+        "tried": { "type": "string" },
+        "failure_location": { "type": "string" },
+        "root_cause": { "type": "string" },
+        "recommended_next_steps": { "type": "array", "items": { "type": "string" } },
+        "downstream_consequences": { "type": "string" }
+      }
+    },
+    "facts": {
+      "type": "object",
+      "required": ["unit_title", "attempts", "reason", "blocked_branch", "blocked_sha", "changed_files", "added_lines", "deleted_lines", "usd", "gates"],
+      "properties": {
+        "unit_title": { "type": "string" },
+        "attempts": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string" },
+        "blocked_branch": { "type": "string" },
+        "blocked_sha": { "type": "string" },
+        "changed_files": { "type": "array", "items": { "type": "string" } },
+        "added_lines": { "type": "integer" },
+        "deleted_lines": { "type": "integer" },
+        "usd": { "type": "number" },
+        "gates": { "type": "array" }
+      }
+    }
+  }
+}

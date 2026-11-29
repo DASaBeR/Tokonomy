@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tokonomy.dev/schemas/tokonomy.run-summary.v1.schema.json",
+  "title": "Tokonomy Run Summary v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "run_id", "task", "strategy", "status", "exit_code", "branch", "base_sha", "head_sha", "costs", "units"],
+  "properties": {
+    "schema": { "const": "tokonomy.run-summary/1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "task": { "type": "string" },
+    "mode": { "type": ["string", "null"], "enum": ["solo", "review", "supervise", null] },
+    "strategy": { "type": "string" },
+    "status": { "enum": ["completed", "completed_with_blocked_units", "failed", "stopped_needs_input"] },
+    "exit_code": { "type": "integer", "enum": [0, 1, 2, 3] },
+    "branch": { "type": "string" },
+    "base_sha": { "type": "string" },
+    "head_sha": { "type": "string" },
+    "dirty_workspace_choice": { "type": "string" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "costs": {
+      "type": "object",
+      "required": ["total_usd", "metered_usd", "estimated_usd", "has_unknown_cost", "by_tier", "by_purpose"],
+      "properties": {
+        "total_usd": { "type": "number" },
+        "metered_usd": { "type": "number" },
+        "estimated_usd": { "type": "number" },
+        "has_unknown_cost": { "type": "boolean" },
+        "by_tier": { "type": "array" },
+        "by_purpose": { "type": "array" }
+      }
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["unit_id", "title", "status", "attempts"],
+        "properties": {
+          "unit_id": { "type": "string" },
+          "title": { "type": "string" },
+          "status": { "type": "string" },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "takeovers": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string" },
+          "blocked_branch": { "type": ["string", "null"] },
+          "blocked_sha": { "type": ["string", "null"] },
+          "review_report": { "type": ["string", "null"] },
+          "failure_report": { "type": ["string", "null"] },
+          "extra_tests_report": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "decisions": { "type": "array" },
+    "review_summary": { "type": ["object", "null"] }
+  }
+}

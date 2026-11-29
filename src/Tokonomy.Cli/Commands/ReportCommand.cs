@@ -31,7 +31,9 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
         }
 
         using var ledger = new SqliteLedger(config.LedgerPath);
-        return settings.RunId is null ? List(ledger, settings) : Detail(ledger, settings.RunId, settings.Json);
+        return settings.RunId is null
+            ? List(ledger, settings)
+            : Detail(config, ledger, settings.RunId, settings.Json);
     }
 
     private int List(SqliteLedger ledger, ReportSettings settings)
@@ -102,7 +104,7 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
         }
     }
 
-    private int Detail(SqliteLedger ledger, string runId, bool json)
+    private int Detail(Tokonomy.Runtime.Config.TokonomyConfig config, SqliteLedger ledger, string runId, bool json)
     {
         var summary = ledger.GetSummary(runId);
         if (summary is null)
@@ -111,9 +113,19 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
             return ExitCodes.Failed;
         }
 
+        var reportsRoot = Tokonomy.Runtime.Config.ReportsLocation.Resolve(config);
+        var savedReport = Tokonomy.Runtime.Orchestration.RunReports.TryReadLatestSummary(reportsRoot, runId);
         if (json)
         {
-            Output.Json(console, summary);
+            if (savedReport is not null)
+            {
+                Output.Json(console, new { summary, report = savedReport });
+            }
+            else
+            {
+                Output.Json(console, summary);
+            }
+
             return ExitCodes.Ok;
         }
 
@@ -198,6 +210,26 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
             }
         }
 
+        if (savedReport is not null)
+        {
+            var relDir = Path.GetRelativePath(config.RepoRoot, Path.Combine(reportsRoot, runId));
+            console.MarkupLine($"[bold]Saved report:[/] {Markup.Escape(relDir)}");
+            foreach (var u in savedReport.Units.Where(u => u.Status == "blocked" || u.FailureReport is not null || u.ReviewReport is not null || u.ExtraTestsReport is not null))
+            {
+                var notes = new List<string>();
+                if (u.BlockedBranch is not null) notes.Add($"branch {u.BlockedBranch}");
+                if (u.ReviewReport is not null) notes.Add(u.ReviewReport);
+                if (u.ExtraTestsReport is not null) notes.Add(u.ExtraTestsReport);
+                if (u.FailureReport is not null) notes.Add(u.FailureReport);
+                console.MarkupLine($"  {Markup.Escape(u.UnitId)} ({Markup.Escape(u.Status)}): {Markup.Escape(string.Join(" · ", notes))}");
+            }
+
+            if (savedReport.ReviewSummary is { } rs)
+            {
+                console.MarkupLine($"Review bugs: found {rs.BugsFound.Count} · fixed {rs.BugsFixed.Count} · remaining {rs.BugsRemaining.Count} · manual {rs.ManualInvestigation.Count}");
+            }
+        }
+
         return ExitCodes.Ok;
     }
 
@@ -209,6 +241,8 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
     private static string StatusMarkup(RunStatus status) => status switch
     {
         RunStatus.Pass => "[green]PASS[/]",
+        RunStatus.PassWithBlocked => "[yellow]PASS (BLOCKED)[/]",
+        RunStatus.AwaitingDecision => "[yellow]AWAITING DECISION[/]",
         RunStatus.Fail => "[red]FAIL[/]",
         RunStatus.AbortedBudget => "[red]ABORTED (budget)[/]",
         RunStatus.Error => "[red]ERROR[/]",

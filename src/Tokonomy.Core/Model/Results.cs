@@ -122,13 +122,14 @@ public enum ReviewVerdict
 /// The architect's read of the combined diff after every unit passed its gates. Advisory only: gates outrank opinions,
 /// so a review never turns a passing run into a failing one; it surfaces concerns for the human who merges.
 /// </summary>
-public sealed record FinalReview(ReviewVerdict Verdict, string Summary, IReadOnlyList<string> Concerns, string Model = "");
+public sealed record FinalReview(ReviewVerdict Verdict, string Summary, IReadOnlyList<string> Concerns, string Model = "", ReviewCoverage? Coverage = null);
 
 public enum UnitReviewVerdict
 {
     Approve,
     ApproveWithWarnings,
     RequestChanges,
+    SplitRecommended,
     Blocked,
     HumanDecisionRequired,
 
@@ -149,7 +150,7 @@ public sealed record ReviewFinding(string Severity, string Category, string? Fil
 /// The architect's review of one unit after its gates passed. It complements the gates and never overrides them: a
 /// unit is reviewed only once every mandatory gate passed, and approval cannot accept a unit whose gates failed.
 /// </summary>
-public sealed record UnitReview(UnitReviewVerdict Verdict, string Summary, IReadOnlyList<ReviewFinding> Findings, string Model = "")
+public sealed record UnitReview(UnitReviewVerdict Verdict, string Summary, IReadOnlyList<ReviewFinding> Findings, string Model = "", ReviewCoverage? Coverage = null)
 {
     public bool Accepts => Verdict is UnitReviewVerdict.Approve or UnitReviewVerdict.ApproveWithWarnings;
 }
