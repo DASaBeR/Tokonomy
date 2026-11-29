@@ -79,7 +79,7 @@ public sealed class ArchitectShareTests : IDisposable
     }
 
     private List<JsonElement> CapEvents() =>
-        _ledger.ListEvents("run-1", ArchitectShare.CapEvent).Select(p => JsonDocument.Parse(p).RootElement).ToList();
+        _ledger.ListEvents("run-1", ArchitectShare.CapEvent).Select(p => JsonElement.Parse(p)).ToList();
 
     [Fact]
     public async Task Skip_architect_skips_an_optional_review_records_why_and_the_run_continues()
