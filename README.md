@@ -1,6 +1,8 @@
 <div align="center">
 
-# Tokonomy
+<img src="docs/assets/banners/tokonomy-github-banner.png" alt="Tokonomy — AI Coding-Agent Orchestration & Engineering Control" width="100%">
+
+<br>
 
 **A strong AI plans. A cheaper AI builds. Automatic checks decide what is accepted.**
 
@@ -377,5 +379,13 @@ Please run `dotnet test` before opening a pull request. There is no separate con
 ## License
 
 [MIT](LICENSE) © Mohsen Saberi
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/tokonomy-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logos/tokonomy-logo-light.png">
+    <img src="docs/assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="220">
+  </picture>
+</p>
 
 <sub>Keywords: AI coding agents, LLM orchestration, reduce LLM costs, token cost optimization, multi-agent coding, cost per successful task, Claude Code, Codex, Gemini CLI, OpenCode, quality gates, .NET CLI, open source.</sub>

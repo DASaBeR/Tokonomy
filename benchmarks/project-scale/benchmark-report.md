@@ -1,3 +1,13 @@
+<p>
+  <a href="../../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/logos/tokonomy-logo-light.png">
+      <img src="../../docs/assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Project-scale run of Strategy 5: report
 
 **Date:** 2026-11-13 · **Tokonomy:** branch `feature/adaptive-supervision-and-recovery` plus the fixes listed in section 9 · **Status of the evidence:** one run, one plan, no paired Strategy 4 result, no independent quality review yet (section 11).

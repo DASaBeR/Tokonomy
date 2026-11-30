@@ -1,3 +1,13 @@
+<p>
+  <a href="../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/logos/tokonomy-logo-light.png">
+      <img src="assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Gate isolation: setup, architecture, verification, troubleshooting
 
 Gates (tests, builds, linters), prepare steps and benchmark acceptance commands execute code that a worker wrote. Tokonomy runs them in a disposable **Windows Sandbox** VM, so that code cannot reach your files, your credentials or the network. Why Windows Sandbox and not Hyper-V VMs, containers or a separate account: [gate-isolation-research.md](gate-isolation-research.md). The threats it does and does not cover are G1-G13 in [threat-model.md](threat-model.md). Configuration reference: [config.md](config.md#gate-execution).

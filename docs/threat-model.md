@@ -1,3 +1,13 @@
+<p>
+  <a href="../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/logos/tokonomy-logo-light.png">
+      <img src="assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Tokonomy threat model (v1)
 
 Status: reviewed for M1 (first executor adapter, metering proxy), updated for the Claude architect + Antigravity worker setup (T11-T15) for worktree escape, temp isolation and credential hardening (T16-T20; verified against `agy` 1.5.3 and Claude Code 2.1.x on Windows), and for isolated gate execution in Windows Sandbox (T16 revised, G1-G13; see [gate-isolation-research.md](gate-isolation-research.md) and [gate-isolation.md](gate-isolation.md)). Review again whenever a trust boundary changes or either CLI is upgraded: the permission behavior below is observed, not documented by the vendor.

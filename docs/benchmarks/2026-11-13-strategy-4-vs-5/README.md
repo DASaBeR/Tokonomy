@@ -1,3 +1,13 @@
+<p>
+  <a href="../../../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="../../assets/logos/tokonomy-logo-light.png">
+      <img src="../../assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Strategy 4 vs strategy 5: live benchmark, 2026-11-13
 
 **Decision: keep strategy 5 opt-in.** On these tasks it was never needed: the strong model removed every planted

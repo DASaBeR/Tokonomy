@@ -3,6 +3,7 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>tokonomy</AssemblyName>
     <RootNamespace>Tokonomy.Cli</RootNamespace>
+    <ApplicationIcon>../../docs/assets/logos/tokonomy.ico</ApplicationIcon>
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- single-file publish settings; RID is supplied by the release workflow -->
     <PublishSingleFile>true</PublishSingleFile>

@@ -1,3 +1,13 @@
+<p>
+  <a href="../../../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="../../assets/logos/tokonomy-logo-light.png">
+      <img src="../../assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Baseline pilot, first results (2026-11-15): direct Claude vs strategies 4 and 5 on one hard task
 
 This is an **interim** result: one task (`csv-import`), three trials per arm, plus a three-trial smoke run on

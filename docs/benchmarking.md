@@ -1,3 +1,13 @@
+<p>
+  <a href="../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/logos/tokonomy-logo-light.png">
+      <img src="assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Benchmarking
 
 Tokonomy's premise is a hypothesis. `tokonomy bench` exists to test it on your own tasks before anyone believes it.

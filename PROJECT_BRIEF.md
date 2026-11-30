@@ -1,3 +1,13 @@
+<p>
+  <a href="README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/logos/tokonomy-logo-light.png">
+      <img src="docs/assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="220">
+    </picture>
+  </a>
+</p>
+
 # Tokonomy — Project Brief v2
 
 > **Make AI coding cheaper. Keep engineering quality high.**

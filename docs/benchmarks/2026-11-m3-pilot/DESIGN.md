@@ -1,3 +1,13 @@
+<p>
+  <a href="../../../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="../../assets/logos/tokonomy-logo-light.png">
+      <img src="../../assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Baseline pilot: direct Claude vs strategies 4 and 5 (design, written before any trial)
 
 **Question.** Does planning with a strong model and coding with a cheap one (strategies 4 and 5) accept about as many

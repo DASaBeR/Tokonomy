@@ -1,3 +1,13 @@
+<p>
+  <a href="../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/logos/tokonomy-logo-light.png">
+      <img src="assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Gate isolation: research and recommended architecture (Phase 2.5)
 
 Status: research complete. The architecture was approved and **implemented** on 2026-11-10, and **verified live** the same day: 16/16 live tests passed on Windows 11 Pro 26200 with wsb 0.8.107. Setup, results and troubleshooting are in [gate-isolation.md](gate-isolation.md).

@@ -1,3 +1,13 @@
+<p>
+  <a href="../../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/logos/tokonomy-logo-light.png">
+      <img src="../../docs/assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Project-scale benchmark (Strategy 5)
 
 A single run of Tokonomy's Strategy 5 on a large, realistic build: a multi-module full-stack web product (ASP.NET Core API, Next.js frontend, PostgreSQL, Docker deployment) built from a written specification. The goal was to see how adaptive supervision behaves on a project, not on isolated tasks.

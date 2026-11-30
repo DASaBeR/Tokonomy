@@ -1,3 +1,13 @@
+<p>
+  <a href="README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/logos/tokonomy-logo-light.png">
+      <img src="docs/assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="220">
+    </picture>
+  </a>
+</p>
+
 # Tokonomy: what we built and how it works
 
 > The folder on disk is still called `Taskrail`, but the project was renamed to **Tokonomy** (token + economy). The solution is `Tokonomy.slnx`, the CLI command is `tokonomy`, and the per-project folder is `.tokonomy/`.

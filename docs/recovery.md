@@ -1,3 +1,13 @@
+<p>
+  <a href="../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logos/tokonomy-logo-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/logos/tokonomy-logo-light.png">
+      <img src="assets/logos/tokonomy-logo-light.png" alt="Tokonomy" width="200">
+    </picture>
+  </a>
+</p>
+
 # Crash recovery: `tokonomy run --resume`
 
 A run can be interrupted at any point: the machine reboots, the terminal closes, Ctrl+C, a provider call hangs past
