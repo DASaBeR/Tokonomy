@@ -56,10 +56,11 @@ public sealed class EstimateScreenTests : IDisposable
             Interactive = InteractionSupport.No,
         });
         console.Profile.Width = 200;
+        console.Profile.Capabilities.Ansi = false;
 
         Ui.EstimateScreen(console, estimate, measuredPlanningUsd: 0.11m, planningEstimated: false);
         Ui.ExplainEstimate(console, estimate);
-        var text = writer.ToString();
+        var text = System.Text.RegularExpressions.Regex.Replace(writer.ToString(), @"\x1B\[[0-9;]*[A-Za-z]", "");
 
         Assert.Contains("Plan: 3 unit(s), about", text, StringComparison.Ordinal);
         Assert.Contains("U3: money", text, StringComparison.Ordinal);
@@ -182,12 +183,13 @@ public sealed class EstimateScreenTests : IDisposable
             Interactive = InteractionSupport.No,
         });
         console.Profile.Width = 220;
+        console.Profile.Capabilities.Ansi = false;
 
         var planExit = await TokonomyApp.RunAsync(
             ["plan", "Add helper", "--mode", "review", "--explain-estimate", "--no-questions", "--config", ConfigDir],
             console,
             services: services);
-        var planOut = writer.ToString();
+        var planOut = System.Text.RegularExpressions.Regex.Replace(writer.ToString(), @"\x1B\[[0-9;]*[A-Za-z]", "");
         Assert.Equal(0, planExit);
         Assert.Contains("Rough estimate", planOut, StringComparison.Ordinal);
         Assert.Contains("Estimate assumptions", planOut, StringComparison.Ordinal);

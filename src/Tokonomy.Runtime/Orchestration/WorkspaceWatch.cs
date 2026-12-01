@@ -144,23 +144,37 @@ internal sealed class WorkspaceWatch : IDisposable
     /// <summary>What the next attempt may not touch (links + git-ignored secrets + built-in secret files + pre-existing untracked).</summary>
     public IReadOnlyList<PathRestriction> Restrictions()
     {
-        var list = new List<PathRestriction>();
+        var byPath = new Dictionary<string, PathRestriction>(StringComparer.OrdinalIgnoreCase);
+
+        void AddRestriction(PathRestriction item)
+        {
+            var key = item.RelativePath.TrimEnd('/');
+            if (byPath.TryGetValue(key, out var existing))
+            {
+                byPath[key] = existing with { DenyRead = existing.DenyRead || item.DenyRead };
+            }
+            else
+            {
+                byPath[key] = item;
+            }
+        }
+
         foreach (var l in _escapingBaseline)
         {
-            list.Add(new PathRestriction(l.RelativePath, DenyRead: true, $"link to {l.Target}"));
+            AddRestriction(new PathRestriction(l.RelativePath, DenyRead: true, $"link to {l.Target}"));
         }
 
         foreach (var p in _ignored)
         {
             var allowRead = SecretPatterns.IsAllowed(p, _workerReadAllow);
-            list.Add(new PathRestriction(p, DenyRead: !allowRead, allowRead ? "ignored by git (read allowed by policy)" : "ignored by git"));
+            AddRestriction(new PathRestriction(p, DenyRead: !allowRead, allowRead ? "ignored by git (read allowed by policy)" : "ignored by git"));
         }
 
         foreach (var s in _secretFiles)
         {
             if (!SecretPatterns.IsAllowed(s, _workerReadAllow))
             {
-                list.Add(new PathRestriction(s, DenyRead: true, "secret file pattern"));
+                AddRestriction(new PathRestriction(s, DenyRead: true, "secret file pattern"));
             }
         }
 
@@ -168,11 +182,11 @@ internal sealed class WorkspaceWatch : IDisposable
         {
             if (!SecretPatterns.IsAllowed(u, _workerReadAllow))
             {
-                list.Add(new PathRestriction(u, DenyRead: true, "pre-existing untracked file"));
+                AddRestriction(new PathRestriction(u, DenyRead: true, "pre-existing untracked file"));
             }
         }
 
-        return list;
+        return [.. byPath.Values];
     }
 
     public string? CheckLinks(string when)

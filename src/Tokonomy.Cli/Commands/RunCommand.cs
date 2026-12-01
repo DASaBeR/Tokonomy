@@ -550,7 +550,9 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 try
                 {
                     var before = await git.HeadAsync(config.RepoRoot, cancellationToken);
-                    await git.RunAsync(config.RepoRoot, ["merge", "--no-edit", runBranch], cancellationToken);
+                    var hasIdentity = !string.IsNullOrWhiteSpace(await git.RunAsync(config.RepoRoot, ["config", "user.email"], cancellationToken, allowFailure: true));
+                    List<string> mergePrefix = hasIdentity ? [] : ["-c", "user.name=Tokonomy", "-c", "user.email=tokonomy@localhost"];
+                    await git.RunAsync(config.RepoRoot, [.. mergePrefix, "merge", "--no-edit", runBranch], cancellationToken);
                     var after = await git.HeadAsync(config.RepoRoot, cancellationToken);
                     Ui.Done(console, $"Merged {runBranch} into {originalBranch} ({after[..Math.Min(8, after.Length)]}).");
                     var changed = (await git.RunAsync(config.RepoRoot, ["diff", "--name-only", before, after], cancellationToken))

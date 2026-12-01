@@ -505,7 +505,9 @@ public sealed partial class RunWorkspace
         await Git(["checkout", "--quiet", OriginalBranch], ct);
         try
         {
-            await Git(["merge", "--no-edit", Branch], ct);
+            var hasIdentity = !string.IsNullOrWhiteSpace(await Git(["config", "user.email"], ct, allowFailure: true));
+            List<string> mergePrefix = hasIdentity ? [] : ["-c", "user.name=Tokonomy", "-c", "user.email=tokonomy@localhost"];
+            await Git([.. mergePrefix, "merge", "--no-edit", Branch], ct);
             var sha = await HeadAsync(ct);
             return (true, sha, null);
         }

@@ -126,7 +126,30 @@ public sealed class ProcessCrashTests : IDisposable
         }
     }
 
-    private string[] LogLines() => File.Exists(Log) ? File.ReadAllLines(Log) : [];
+    private string[] LogLines()
+    {
+        if (!File.Exists(Log))
+        {
+            return [];
+        }
+
+        try
+        {
+            using var stream = new FileStream(Log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            var lines = new List<string>();
+            while (reader.ReadLine() is { } line)
+            {
+                lines.Add(line);
+            }
+
+            return [.. lines];
+        }
+        catch (IOException)
+        {
+            return [];
+        }
+    }
 
     [Fact]
     public async Task A_killed_run_is_resumed_in_a_new_process_without_redoing_completed_work()

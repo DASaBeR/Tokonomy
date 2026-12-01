@@ -418,7 +418,7 @@ public sealed class LiveWorkspaceTests : IDisposable
         _repo.Git("checkout", "--quiet", "-b", "tokonomy/run-branch-test");
         File.WriteAllText(Path.Combine(_repo.Path, "feature.txt"), "new feature\n");
         _repo.Git("add", "feature.txt");
-        _repo.Git("commit", "-q", "-m", "add feature");
+        _repo.Git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-q", "-m", "add feature");
         var headSha = _repo.Git("rev-parse", "HEAD").Trim();
         var outcome = new RunOutcome
         {
@@ -443,12 +443,12 @@ public sealed class LiveWorkspaceTests : IDisposable
         _repo.Git("checkout", "--quiet", "-b", "tokonomy/run-conflict");
         File.WriteAllText(Path.Combine(_repo.Path, "app.txt"), "branch edit\n");
         _repo.Git("add", "app.txt");
-        _repo.Git("commit", "-q", "-m", "branch edit");
+        _repo.Git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-q", "-m", "branch edit");
 
         _repo.Git("checkout", "--quiet", "main");
         File.WriteAllText(Path.Combine(_repo.Path, "app.txt"), "main conflicting edit\n");
         _repo.Git("add", "app.txt");
-        _repo.Git("commit", "-q", "-m", "main edit");
+        _repo.Git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-q", "-m", "main edit");
 
         _repo.Git("checkout", "--quiet", "tokonomy/run-conflict");
         var conflictOutcome = outcome with { Branch = "tokonomy/run-conflict", HeadSha = _repo.Git("rev-parse", "HEAD").Trim() };

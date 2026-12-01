@@ -114,7 +114,13 @@ public class ProxyTests
         var live = new ProxySettings { Enabled = true, Url = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}" };
         Assert.True((await ProxyDiagnostics.ProbeProxyAsync(live, CancellationToken.None)).Ok);
         listener.Stop();
-        Assert.False((await ProxyDiagnostics.ProbeProxyAsync(live, CancellationToken.None)).Ok);
+
+        using var unused = new TcpListener(IPAddress.Loopback, 0);
+        unused.Start();
+        var deadPort = ((IPEndPoint)unused.LocalEndpoint).Port;
+        unused.Stop();
+        var dead = new ProxySettings { Enabled = true, Url = $"http://127.0.0.1:{deadPort}" };
+        Assert.False((await ProxyDiagnostics.ProbeProxyAsync(dead, CancellationToken.None)).Ok);
     }
 
     [Fact]
