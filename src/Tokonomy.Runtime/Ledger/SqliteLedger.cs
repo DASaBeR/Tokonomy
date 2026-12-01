@@ -39,6 +39,11 @@ public interface ILedger
 
     /// <summary>Recorded spend attributed to one unit in a run (model calls recorded with that unit id).</summary>
     decimal GetUnitSpend(string runId, string unitId);
+
+    void SetRunContext(string runId, string? mode, string? architectModel, string? workerModel, string? extraTests);
+    void RecordUnitEstimate(string runId, string unitId, string name, UnitEstimateRecord estimate);
+    UnitEstimateRecord? GetUnitEstimate(string runId, string unitId);
+    IReadOnlyList<HistoricalUnitSample> ListHistoricalUnitSamples(string mode, string sizeBucket, string? language);
 }
 
 /// <summary>
@@ -207,6 +212,18 @@ public sealed class SqliteLedger : ILedger, IDisposable
         """
         ALTER TABLE runs ADD COLUMN mode TEXT;
         """,
+        // v7: similarity context on runs and pre-run unit estimates for P4.
+        """
+        ALTER TABLE runs ADD COLUMN architect_model TEXT;
+        ALTER TABLE runs ADD COLUMN worker_model TEXT;
+        ALTER TABLE runs ADD COLUMN extra_tests TEXT;
+        ALTER TABLE units ADD COLUMN size_bucket TEXT;
+        ALTER TABLE units ADD COLUMN language TEXT;
+        ALTER TABLE units ADD COLUMN estimate_low_micros INTEGER;
+        ALTER TABLE units ADD COLUMN estimate_high_micros INTEGER;
+        ALTER TABLE units ADD COLUMN estimate_method TEXT;
+        ALTER TABLE units ADD COLUMN algorithm_version TEXT;
+        """,
     ];
 
     private readonly SqliteConnection _connection;
@@ -231,9 +248,129 @@ public sealed class SqliteLedger : ILedger, IDisposable
     {
         ArgumentNullException.ThrowIfNull(run);
         Execute(
-            "INSERT INTO runs(id, strategy, mode, task_id, repo, base_sha, status, started, cost_source) VALUES($id, $s, $m, $t, $r, $b, $st, $start, $cs)",
-            ("$id", run.Id), ("$s", run.Strategy), ("$m", run.Mode), ("$t", run.TaskId), ("$r", run.Repo), ("$b", run.BaseSha),
+            """
+            INSERT INTO runs(id, strategy, mode, architect_model, worker_model, extra_tests, task_id, repo, base_sha, status, started, cost_source)
+            VALUES($id, $s, $m, $am, $wm, $et, $t, $r, $b, $st, $start, $cs)
+            """,
+            ("$id", run.Id), ("$s", run.Strategy), ("$m", run.Mode),
+            ("$am", run.ArchitectModel), ("$wm", run.WorkerModel), ("$et", run.ExtraTests),
+            ("$t", run.TaskId), ("$r", run.Repo), ("$b", run.BaseSha),
             ("$st", run.Status.ToString()), ("$start", Iso(run.Started)), ("$cs", run.CostSource.ToString()));
+    }
+
+    public void SetRunContext(string runId, string? mode, string? architectModel, string? workerModel, string? extraTests) =>
+        Execute(
+            """
+            UPDATE runs
+            SET mode = COALESCE($m, mode),
+                strategy = COALESCE($m, strategy),
+                architect_model = COALESCE($am, architect_model),
+                worker_model = COALESCE($wm, worker_model),
+                extra_tests = COALESCE($et, extra_tests)
+            WHERE id = $id
+            """,
+            ("$m", mode), ("$am", architectModel), ("$wm", workerModel), ("$et", extraTests), ("$id", runId));
+
+    public void RecordUnitEstimate(string runId, string unitId, string name, UnitEstimateRecord estimate)
+    {
+        ArgumentNullException.ThrowIfNull(estimate);
+        Execute(
+            """
+            INSERT INTO units(id, run_id, name, status, attempts, takeovers, size_bucket, language, estimate_low_micros, estimate_high_micros, estimate_method, algorithm_version)
+            VALUES($u, $r, $n, 'planned', 0, 0, $sb, $lang, $low, $high, $meth, $ver)
+            ON CONFLICT(run_id, id) DO UPDATE SET
+                size_bucket = excluded.size_bucket,
+                language = excluded.language,
+                estimate_low_micros = excluded.estimate_low_micros,
+                estimate_high_micros = excluded.estimate_high_micros,
+                estimate_method = excluded.estimate_method,
+                algorithm_version = excluded.algorithm_version
+            """,
+            ("$u", unitId), ("$r", runId), ("$n", name),
+            ("$sb", estimate.SizeBucket), ("$lang", estimate.Language),
+            ("$low", ToMicros(estimate.EstimateLowUsd)), ("$high", ToMicros(estimate.EstimateHighUsd)),
+            ("$meth", estimate.EstimateMethod), ("$ver", estimate.AlgorithmVersion));
+    }
+
+    public UnitEstimateRecord? GetUnitEstimate(string runId, string unitId)
+    {
+        using var cmd = Command(
+            """
+            SELECT size_bucket, language, estimate_low_micros, estimate_high_micros, estimate_method, algorithm_version
+            FROM units
+            WHERE run_id = $r AND id = $u AND estimate_method IS NOT NULL
+            """,
+            ("$r", runId), ("$u", unitId));
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        return new UnitEstimateRecord(
+            reader.IsDBNull(0) ? "M" : reader.GetString(0),
+            reader.IsDBNull(1) ? "unknown" : reader.GetString(1),
+            reader.IsDBNull(2) ? 0m : FromMicros(reader.GetInt64(2)),
+            reader.IsDBNull(3) ? 0m : FromMicros(reader.GetInt64(3)),
+            reader.GetString(4),
+            reader.IsDBNull(5) ? "" : reader.GetString(5));
+    }
+
+    public IReadOnlyList<HistoricalUnitSample> ListHistoricalUnitSamples(string mode, string sizeBucket, string? language)
+    {
+        var clauses = new List<string>
+        {
+            "(r.mode = $mode OR (r.mode IS NULL AND r.strategy = $mode))",
+            "u.size_bucket = $size",
+        };
+        var args = new List<(string, object?)>
+        {
+            ("$mode", mode),
+            ("$size", sizeBucket),
+        };
+        if (!string.IsNullOrWhiteSpace(language) && !string.Equals(language, "unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            clauses.Add("(u.language IS NULL OR u.language = 'unknown' OR LOWER(u.language) = LOWER($lang))");
+            args.Add(("$lang", language));
+        }
+
+        var sql = $"""
+            SELECT u.run_id, u.id, r.repo, COALESCE(r.mode, r.strategy), r.architect_model, r.worker_model, r.extra_tests,
+                   u.size_bucket, COALESCE(u.language, 'unknown'), u.status, r.status, u.attempts, u.takeovers,
+                   COALESCE((SELECT SUM(c.usd_micros) FROM llm_calls c WHERE c.run_id = u.run_id AND c.unit_id = u.id), 0),
+                   COALESCE((SELECT MAX(CASE WHEN c.source = 'Unknown' THEN 1 ELSE 0 END) FROM llm_calls c WHERE c.run_id = u.run_id AND c.unit_id = u.id), 0),
+                   COALESCE((SELECT SUM(a.duration_ms) FROM attempts a WHERE a.run_id = u.run_id AND a.unit_id = u.id), 0)
+                   + COALESCE((SELECT SUM(g.duration_ms) FROM gate_results g JOIN attempts a ON a.id = g.attempt_id WHERE a.run_id = u.run_id AND a.unit_id = u.id), 0)
+            FROM units u
+            JOIN runs r ON r.id = u.run_id
+            WHERE {string.Join(" AND ", clauses)}
+            """;
+
+        using var cmd = Command(sql, [.. args]);
+        using var reader = cmd.ExecuteReader();
+        var list = new List<HistoricalUnitSample>();
+        while (reader.Read())
+        {
+            list.Add(new HistoricalUnitSample(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetString(7),
+                reader.GetString(8),
+                reader.GetString(9),
+                reader.GetString(10),
+                reader.GetInt32(11),
+                reader.GetInt32(12),
+                FromMicros(reader.GetInt64(13)),
+                reader.GetInt64(14) == 1,
+                reader.GetInt64(15)));
+        }
+
+        return list;
     }
 
     public void SetRunStatus(string runId, RunStatus status) =>
@@ -826,7 +963,8 @@ public sealed class SqliteLedger : ILedger, IDisposable
         using var cmd = Command(
             $"""
             SELECT r.id, r.strategy, r.task_id, r.repo, r.base_sha, r.status, r.started, r.ended, r.cost_source,
-                   COALESCE((SELECT SUM(usd_micros) FROM llm_calls c WHERE c.run_id = r.id), 0), r.mode
+                   COALESCE((SELECT SUM(usd_micros) FROM llm_calls c WHERE c.run_id = r.id), 0), r.mode,
+                   r.architect_model, r.worker_model, r.extra_tests
             FROM runs r {where} ORDER BY r.started DESC LIMIT $limit
             """,
             [.. args, ("$limit", limit)]);
@@ -839,6 +977,9 @@ public sealed class SqliteLedger : ILedger, IDisposable
                 Id = reader.GetString(0),
                 Strategy = reader.GetString(1),
                 Mode = reader.IsDBNull(10) ? null : reader.GetString(10),
+                ArchitectModel = reader.IsDBNull(11) ? null : reader.GetString(11),
+                WorkerModel = reader.IsDBNull(12) ? null : reader.GetString(12),
+                ExtraTests = reader.IsDBNull(13) ? null : reader.GetString(13),
                 TaskId = reader.GetString(2),
                 Repo = reader.GetString(3),
                 BaseSha = reader.GetString(4),

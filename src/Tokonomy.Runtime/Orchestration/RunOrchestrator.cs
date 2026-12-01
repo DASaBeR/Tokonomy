@@ -225,6 +225,31 @@ public sealed partial class RunOrchestrator(
 
         using var heldLock = runLock;
         ledger.SetRunStatus(request.RunId, RunStatus.Running);
+        if (request.Mode is { } activeMode)
+        {
+            var extraTestsWire = Estimates.RoughEstimator.ResolveExtraTests(policy, request.ExtraTests).ToWire();
+            var archModel = request.ArchitectModel ?? policy.Models.Architect;
+            var workModel = activeMode == ExecutionMode.Solo ? archModel : (request.WorkerModel ?? policy.Models.Worker);
+            ledger.SetRunContext(request.RunId, activeMode.ToWire(), archModel, workModel, extraTestsWire);
+            var estimate = Estimates.RunEstimator.Estimate(
+                request.Contract, policy, request.Prices, ledger, request.RepoRoot, request.AlreadySpentUsd, request.ExtraTests);
+            var modeEstimate = estimate.Modes[activeMode];
+            for (var i = 0; i < request.Contract.Units.Count && i < modeEstimate.Units.Count; i++)
+            {
+                var u = request.Contract.Units[i];
+                var ue = modeEstimate.Units[i];
+                if (ledger.GetUnitEstimate(request.RunId, u.Id) is null)
+                {
+                    ledger.RecordUnitEstimate(request.RunId, u.Id, u.Title, new UnitEstimateRecord(
+                        ue.Sizing.Bucket.ToWire(),
+                        ue.Sizing.Language,
+                        ue.LowUsd,
+                        ue.HighUsd,
+                        ue.Method.ToWire(),
+                        ue.AlgorithmVersion));
+                }
+            }
+        }
         // max_usd_per_task caps the whole task (planning and every earlier run included); max_usd_per_run caps what this one
         // run may add on top of what was already spent. The tighter of the two applies.
         var budgetLimit = BudgetLimit(policy.Budget, request.AlreadySpentUsd);

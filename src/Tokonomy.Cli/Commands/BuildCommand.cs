@@ -46,6 +46,10 @@ public sealed class BuildSettings : CommonSettings
     [CommandOption("--allow-escalation")]
     [Description("Permit non-interactive escalation up to decisions.max_escalation_usd.")]
     public bool AllowEscalation { get; init; }
+
+    [CommandOption("--explain-estimate")]
+    [Description("Show estimation assumptions and per-unit breakdown.")]
+    public bool ExplainEstimate { get; init; }
 }
 
 /// <summary>
@@ -102,7 +106,15 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
 
         // 2. Plan.
         var planner = new PlanCommand(console, runner, services);
-        var (planExit, runId, planned) = await planner.PlanCoreAsync(config, new PlanSettings { Task = task, Mode = settings.Mode, Config = config.ConfigDirectory, NoQuestions = settings.Yes }, cancellationToken);
+        var planSettings = new PlanSettings
+        {
+            Task = task,
+            Mode = settings.Mode,
+            Config = config.ConfigDirectory,
+            NoQuestions = settings.Yes,
+            ExplainEstimate = settings.ExplainEstimate,
+        };
+        var (planExit, runId, planned) = await planner.PlanCoreAsync(config, planSettings, cancellationToken);
         if (planned is null || runId is null)
         {
             return planExit;
@@ -110,6 +122,13 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
 
         console.WriteLine();
         planner.ShowPlan(config, runId, planned);
+
+        var (selectedMode, quit) = planner.ResolveModeWithEstimateScreen(config, runId, planned, planSettings);
+        if (quit)
+        {
+            console.MarkupLine($"Plan saved. Build it later with [bold]tokonomy run --plan {runId}[/]");
+            return ExitCodes.Ok;
+        }
 
         // 3. Confirm.
         console.WriteLine();
@@ -133,11 +152,12 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
             Plan = runId,
             Config = config.ConfigDirectory,
             KeepWorktree = settings.KeepWorktree,
-            Mode = settings.Mode,
+            Mode = selectedMode?.ToWire() ?? settings.Mode,
             ExtraTests = settings.ExtraTests,
             ReportsDir = settings.ReportsDir,
             OnUnitFailure = settings.OnUnitFailure,
             AllowEscalation = settings.AllowEscalation,
+            ExplainEstimate = settings.ExplainEstimate,
         };
         var (runExit, outcome) = await new RunCommand(console, runner, services).RunPlanAsync(config, runSettings, quietHeader: true, cancellationToken);
         if (outcome is null || outcome.Status != RunStatus.Pass)

@@ -14,6 +14,7 @@ using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Git;
 using Tokonomy.Runtime.Ledger;
 using Tokonomy.Runtime.Orchestration;
+using Tokonomy.Runtime.Orchestration.Estimates;
 using Tokonomy.Runtime.Process;
 
 namespace Tokonomy.Cli.Commands;
@@ -55,6 +56,10 @@ public sealed class RunSettings : CommonSettings
     [CommandOption("--allow-escalation")]
     [Description("Permit non-interactive escalation up to decisions.max_escalation_usd.")]
     public bool AllowEscalation { get; init; }
+
+    [CommandOption("--explain-estimate")]
+    [Description("Show estimation assumptions and per-unit breakdown before running.")]
+    public bool ExplainEstimate { get; init; }
 }
 
 public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Services services) : AsyncCommand<RunSettings>
@@ -317,6 +322,31 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         }
 
         var mode = modeKind is { } mk ? Mode.For(mk) : null;
+        var loadedPrices = Services.LoadPrices(config);
+
+        // If a saved plan has no locked-in mode yet (e.g. user quit from `plan` estimate screen) and we are interactive
+        // without `--mode`, let the estimate screen pick the mode before starting.
+        if (resume is null && string.IsNullOrWhiteSpace(settings.Mode) && string.IsNullOrWhiteSpace(plan.Mode)
+            && modeKind is not null && Ui.IsInteractive(console) && !settings.Json)
+        {
+            var est = RunEstimator.Estimate(plan.Contract, policy, loadedPrices, ledger, config.RepoRoot, record.TotalUsd, extraTestsOverride);
+            var picked = Ui.AskModeFromEstimate(console, est, record.TotalUsd, record.CostSource != CostSource.Metered, settings.ExplainEstimate);
+            if (picked is null)
+            {
+                console.MarkupLine($"Plan saved. Run it later with [bold]tokonomy run --plan {runId}[/]");
+                return (ExitCodes.Ok, null);
+            }
+
+            modeKind = picked.Value;
+            mode = Mode.For(picked.Value);
+            artifacts.SavePlan(plan with { Mode = picked.Value.ToWire(), Strategy = picked.Value.ToWire() });
+        }
+        else if (settings.ExplainEstimate && !settings.Json && mode is not null)
+        {
+            var est = RunEstimator.Estimate(plan.Contract, policy, loadedPrices, ledger, config.RepoRoot, record.TotalUsd, extraTestsOverride);
+            Ui.EstimateScreen(console, est, record.TotalUsd, record.CostSource != CostSource.Metered);
+            Ui.ExplainEstimate(console, est);
+        }
 
         // Snapshot of the prices this run is costed with, so its estimated figures can be reproduced after prices.yaml changes.
         var pricesFile = Path.Combine(config.ConfigDirectory, Tokonomy.Runtime.Config.TokonomyConfig.PricesFile);

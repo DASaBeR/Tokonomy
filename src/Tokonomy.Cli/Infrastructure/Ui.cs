@@ -5,6 +5,7 @@ using Spectre.Console.Rendering;
 using Tokonomy.Core.Model;
 using Tokonomy.Runtime.Git;
 using Tokonomy.Runtime.Orchestration;
+using Tokonomy.Runtime.Orchestration.Estimates;
 
 namespace Tokonomy.Cli.Infrastructure;
 
@@ -12,7 +13,8 @@ namespace Tokonomy.Cli.Infrastructure;
 internal static class Ui
 {
     public static bool IsInteractive(IAnsiConsole console) =>
-        console.Profile.Capabilities.Interactive && !Console.IsInputRedirected;
+        console.Profile.Capabilities.Interactive
+        && (!Console.IsInputRedirected || console.Input.GetType().Name == "TestConsoleInput");
 
     /// <summary>Throws away keys typed or pasted ahead of time, so they cannot answer the next prompt by accident.</summary>
     public static void DiscardPendingInput()
@@ -434,6 +436,191 @@ internal static class Ui
                 ExecutionMode.Supervise => "Delegate + Supervise — cheap worker + blocking review + extra tests + takeover",
                 _ => m.ToString(),
             }));
+    }
+
+    public static string FormatEstimateRange(ModeEstimate estimate)
+    {
+        if (estimate.HasUnpricedModel && estimate.HighUsd == 0m)
+        {
+            return "unpriced (" + string.Join(", ", estimate.UnpricedModels) + ")";
+        }
+
+        var suffix = estimate.HasUnpricedModel ? " + unpriced" : "";
+        var showRange = estimate.Mode == ExecutionMode.Supervise || Math.Abs(estimate.HighUsd - estimate.LowUsd) >= 0.01m;
+        if (showRange)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"~${estimate.LowUsd:0.00} - ${estimate.HighUsd:0.00}") + suffix;
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"~${estimate.LowUsd:0.00}") + suffix;
+    }
+
+    public static string FormatDurationRange(TimeSpan low, TimeSpan high) =>
+        high - low < TimeSpan.FromSeconds(10)
+            ? $"~{Duration(low)}"
+            : $"~{Duration(low)} - {Duration(high)}";
+
+    public static string FormatEstimateMethod(ModeEstimate estimate) => estimate.Method switch
+    {
+        EstimateMethod.History => $"History (n={estimate.SampleCount})",
+        EstimateMethod.Blended => $"Blended (n={estimate.SampleCount})",
+        _ => "Rough estimate",
+    };
+
+    public static void EstimateScreen(IAnsiConsole console, RunEstimate estimate, decimal measuredPlanningUsd = 0m, bool planningEstimated = false)
+    {
+        var riskSummary = estimate.RiskyUnits.Count == 0
+            ? "0 units marked risky"
+            : $"{estimate.RiskyUnits.Count} unit(s) marked risky ({string.Join(", ", estimate.RiskyUnits.Select(r => $"{r.UnitId}: {string.Join("/", r.Tags)}"))})";
+
+        console.WriteLine();
+        console.MarkupLine($"[bold]Plan:[/] {estimate.UnitCount} unit(s), about {estimate.EstimatedChangedLines} changed lines, {Markup.Escape(riskSummary)}");
+
+        var table = new Table().Border(TableBorder.Rounded).BorderStyle(Style.Parse("grey"));
+        table.AddColumn("Mode");
+        table.AddColumn("Cost");
+        table.AddColumn("Time");
+        table.AddColumn("Basis");
+        table.AddColumn("Flow");
+
+        foreach (var mode in new[] { ExecutionMode.Solo, ExecutionMode.Review, ExecutionMode.Supervise })
+        {
+            var m = estimate.Modes[mode];
+            var tag = mode == estimate.RecommendedMode ? " [green](recommended)[/]" : "";
+            var label = $"{mode.ToWire()}{tag}";
+            var cost = FormatEstimateRange(m);
+            var time = FormatDurationRange(m.LowDuration, m.HighDuration);
+            var basis = FormatEstimateMethod(m);
+            table.AddRow(label, Markup.Escape(cost), Markup.Escape(time), Markup.Escape(basis), Markup.Escape(m.Summary));
+        }
+
+        console.Write(table);
+        console.MarkupLine($"[bold]Recommended:[/] {estimate.RecommendedMode.ToWire()} [grey]({Markup.Escape(estimate.RecommendationReason)})[/]");
+        Note(console, "Solo plans first, so it costs more than a single unplanned session (direct).");
+        Note(console, "Rough estimates are wide ranges based on planned size and configured prices; actual spend depends on model behavior and retries.");
+        if (measuredPlanningUsd > 0m)
+        {
+            Note(console, $"Planning cost so far (measured separately): {Money(measuredPlanningUsd, planningEstimated)}");
+        }
+    }
+
+    public static void ExplainEstimate(IAnsiConsole console, RunEstimate estimate)
+    {
+        console.WriteLine();
+        console.MarkupLine($"[bold]Estimate assumptions[/] [grey](algorithm {Markup.Escape(estimate.AlgorithmVersion)})[/]");
+        var unitTable = new Table().Border(TableBorder.Simple).BorderStyle(Style.Parse("grey"));
+        unitTable.AddColumn("Unit");
+        unitTable.AddColumn("Size");
+        unitTable.AddColumn("Lang");
+        unitTable.AddColumn("Lines");
+        unitTable.AddColumn("Solo");
+        unitTable.AddColumn("Review");
+        unitTable.AddColumn("Supervise");
+        unitTable.AddColumn("Method");
+
+        var unitCount = estimate.UnitCount;
+        for (var i = 0; i < unitCount; i++)
+        {
+            var soloU = estimate.Modes[ExecutionMode.Solo].Units[i];
+            var revU = estimate.Modes[ExecutionMode.Review].Units[i];
+            var supU = estimate.Modes[ExecutionMode.Supervise].Units[i];
+            unitTable.AddRow(
+                Markup.Escape(soloU.UnitId),
+                soloU.Sizing.Bucket.ToWire(),
+                Markup.Escape(soloU.Sizing.Language),
+                soloU.Sizing.EstimatedLines.ToString(CultureInfo.InvariantCulture),
+                string.Create(CultureInfo.InvariantCulture, $"${soloU.LowUsd:0.00}-${soloU.HighUsd:0.00}"),
+                string.Create(CultureInfo.InvariantCulture, $"${revU.LowUsd:0.00}-${revU.HighUsd:0.00}"),
+                string.Create(CultureInfo.InvariantCulture, $"${supU.LowUsd:0.00}-${supU.HighUsd:0.00}"),
+                $"{revU.Method.ToWire()} (n={revU.SampleCount})");
+        }
+
+        if (unitCount > 0)
+        {
+            console.Write(unitTable);
+        }
+
+        foreach (var mode in new[] { ExecutionMode.Solo, ExecutionMode.Review, ExecutionMode.Supervise })
+        {
+            var m = estimate.Modes[mode];
+            console.MarkupLine($"[grey]{Markup.Escape(mode.DisplayName())}:[/] {Markup.Escape(FormatEstimateMethod(m))}, excluded anomalies: {m.ExcludedAnomalyCount}");
+            foreach (var assumption in m.Assumptions.Take(8))
+            {
+                console.MarkupLine($"  [grey]•[/] {Markup.Escape(assumption)}");
+            }
+        }
+    }
+
+    public static ExecutionMode? AskModeFromEstimate(
+        IAnsiConsole console,
+        RunEstimate estimate,
+        decimal measuredPlanningUsd = 0m,
+        bool planningEstimated = false,
+        bool explainInitially = false)
+    {
+        EstimateScreen(console, estimate, measuredPlanningUsd, planningEstimated);
+        if (explainInitially)
+        {
+            ExplainEstimate(console, estimate);
+        }
+
+        if (!IsInteractive(console))
+        {
+            return estimate.RecommendedMode;
+        }
+
+        DiscardPendingInput();
+        var orderedModes = new[] { ExecutionMode.Review, ExecutionMode.Supervise, ExecutionMode.Solo }
+            .OrderByDescending(m => m == estimate.RecommendedMode)
+            .ToArray();
+
+        while (true)
+        {
+            var choices = new List<string>();
+            foreach (var m in orderedModes)
+            {
+                var key = m switch
+                {
+                    ExecutionMode.Solo => "s",
+                    ExecutionMode.Review => "r",
+                    ExecutionMode.Supervise => "p",
+                    _ => "r",
+                };
+                var rec = m == estimate.RecommendedMode ? " (recommended)" : "";
+                choices.Add($"[{key}] {m.DisplayName()} · {FormatEstimateRange(estimate.Modes[m])}{rec}");
+            }
+
+            choices.Add("[?] Explain estimate assumptions");
+            choices.Add("[q] Quit (keep saved plan without running)");
+
+            var picked = console.Prompt(new SelectionPrompt<string>()
+                .Title(Markup.Escape("Choose [s / r / p], ? to explain, or q to quit:"))
+                .AddChoices(choices)
+                .UseConverter(Markup.Escape));
+
+            if (picked.StartsWith("[?]", StringComparison.Ordinal))
+            {
+                ExplainEstimate(console, estimate);
+                continue;
+            }
+
+            if (picked.StartsWith("[q]", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (picked.StartsWith("[s]", StringComparison.Ordinal))
+            {
+                return ExecutionMode.Solo;
+            }
+
+            if (picked.StartsWith("[p]", StringComparison.Ordinal))
+            {
+                return ExecutionMode.Supervise;
+            }
+
+            return ExecutionMode.Review;
+        }
     }
 }
 

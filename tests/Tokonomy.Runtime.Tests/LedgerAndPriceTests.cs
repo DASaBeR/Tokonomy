@@ -24,7 +24,7 @@ public class SqliteLedgerTests
         using var tmp = new TempDir();
         using var ledger = new SqliteLedger(Path.Combine(tmp.Path, "ledger.db"));
 
-        Assert.Equal(6, ledger.SchemaVersion);
+        Assert.Equal(7, ledger.SchemaVersion);
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public class SqliteLedgerTests
         }
 
         using var ledger = new SqliteLedger(path);
-        Assert.Equal(6, ledger.SchemaVersion);
+        Assert.Equal(7, ledger.SchemaVersion);
         Assert.Equal("old-task", ledger.GetRun("legacy-run")!.TaskId);
         Assert.Null(ledger.GetRun("legacy-run")!.Mode);
 
@@ -85,7 +85,7 @@ public class SqliteLedgerTests
         }
 
         using var ledger = new SqliteLedger(path);
-        Assert.Equal(6, ledger.SchemaVersion);
+        Assert.Equal(7, ledger.SchemaVersion);
         var oldRun = ledger.GetRun("v5-run")!;
         Assert.Equal("4", oldRun.Strategy);
         Assert.Null(oldRun.Mode);
@@ -121,6 +121,69 @@ public class SqliteLedgerTests
         Assert.Equal(1, summary.Stats.UnitsAccepted);
         Assert.Equal(1, summary.Stats.UnitsBlocked);
         Assert.Equal(0.015m, ledger.GetUnitSpend("v6-run", "U2"));
+    }
+
+    [Fact]
+    public void Migrates_v6_database_with_existing_data_to_v7_and_preserves_unit_estimates()
+    {
+        using var tmp = new TempDir();
+        var path = Path.Combine(tmp.Path, "ledger.db");
+        var migrations = (string[])typeof(SqliteLedger).GetField("Migrations", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        using (var conn = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = migrations[0] + migrations[1] + migrations[2] + migrations[3] + migrations[4] + migrations[5] + """
+                INSERT INTO runs(id, strategy, mode, task_id, repo, base_sha, status, started, cost_source)
+                VALUES('v6-existing', 'review', 'review', 'old-review', '.', 'sha0', 'Pass', '2026-11-29T10:00:00Z', 'Metered');
+                INSERT INTO units(id, run_id, name, status, attempts, takeovers) VALUES('U1', 'v6-existing', 'Old unit', 'accepted', 1, 0);
+                PRAGMA user_version = 6;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var ledger = new SqliteLedger(path);
+        Assert.Equal(7, ledger.SchemaVersion);
+        var existing = ledger.GetRun("v6-existing")!;
+        Assert.Equal("review", existing.Mode);
+        Assert.Null(existing.ArchitectModel);
+        Assert.Null(ledger.GetUnitEstimate("v6-existing", "U1"));
+
+        ledger.StartRun(new RunRecord
+        {
+            Id = "v7-run",
+            Strategy = "review",
+            Mode = "review",
+            ArchitectModel = "strong",
+            WorkerModel = "cheap",
+            ExtraTests = "risky_units",
+            TaskId = "est-task",
+            Repo = tmp.Path,
+            BaseSha = "sha1",
+            Status = RunStatus.Pass,
+            Started = DateTimeOffset.UtcNow,
+        });
+        var est = new UnitEstimateRecord("M", "C#", 0.04m, 0.09m, "rough", "est-v1");
+        ledger.RecordUnitEstimate("v7-run", "U1", "Build feature", est);
+        ledger.UpsertUnit("v7-run", "U1", "Build feature", "accepted", 2, 0);
+
+        // Multiple calls + multiple attempts must not multiply sums in ListHistoricalUnitSamples.
+        ledger.RecordLlmCall(new LlmCallRecord { RunId = "v7-run", UnitId = "U1", Role = LlmRole.Worker, Model = "cheap", Usd = 0.02m });
+        ledger.RecordLlmCall(new LlmCallRecord { RunId = "v7-run", UnitId = "U1", Role = LlmRole.Architect, Model = "strong", Usd = 0.05m, Purpose = CallPurposes.UnitReviewComments });
+        var a1 = ledger.RecordAttempt(new AttemptRecord { RunId = "v7-run", UnitId = "U1", Number = 1, Executor = "fake", Duration = TimeSpan.FromSeconds(10), Decision = DecisionKind.Retry, Reason = "fail" });
+        var a2 = ledger.RecordAttempt(new AttemptRecord { RunId = "v7-run", UnitId = "U1", Number = 2, Executor = "fake", Duration = TimeSpan.FromSeconds(15), Decision = DecisionKind.Accept, Reason = "ok" });
+        ledger.RecordGateResult(a1, new GateResult { Gate = "test", Status = GateStatus.Failed, BaselinePassed = true, NewFailures = ["t1"], Duration = TimeSpan.FromSeconds(3) }, null);
+        ledger.RecordGateResult(a2, new GateResult { Gate = "test", Status = GateStatus.Passed, BaselinePassed = true, NewFailures = [], Duration = TimeSpan.FromSeconds(4) }, null);
+
+        var loadedEst = ledger.GetUnitEstimate("v7-run", "U1");
+        Assert.Equal(est, loadedEst);
+
+        var samples = ledger.ListHistoricalUnitSamples("review", "M", "C#");
+        var sample = Assert.Single(samples);
+        Assert.Equal(0.07m, sample.Usd);
+        Assert.Equal(32_000, sample.DurationMs);
+        Assert.Equal("strong", sample.ArchitectModel);
+        Assert.Equal("cheap", sample.WorkerModel);
     }
 
     [Fact]

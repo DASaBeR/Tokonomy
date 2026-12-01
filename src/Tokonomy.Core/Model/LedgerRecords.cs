@@ -44,6 +44,9 @@ public sealed record RunRecord
     public required string Id { get; init; }
     public required string Strategy { get; init; }
     public string? Mode { get; init; }
+    public string? ArchitectModel { get; init; }
+    public string? WorkerModel { get; init; }
+    public string? ExtraTests { get; init; }
     public required string TaskId { get; init; }
     public required string Repo { get; init; }
     public string BaseSha { get; init; } = "";

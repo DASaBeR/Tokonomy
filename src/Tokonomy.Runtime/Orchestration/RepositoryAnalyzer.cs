@@ -54,6 +54,8 @@ public static partial class RepositoryAnalyzer
         [".scss"] = "CSS", [".sql"] = "SQL", [".ps1"] = "PowerShell", [".sh"] = "Shell", [".vue"] = "Vue", [".svelte"] = "Svelte",
     };
 
+    internal static IReadOnlyDictionary<string, string> LanguageByExtension => Languages;
+
     public static async Task<RepoInventory> AnalyzeAsync(
         string repoRoot, string baseSha, string task, GitCli git, CancellationToken ct, int maxChars = 60_000)
     {

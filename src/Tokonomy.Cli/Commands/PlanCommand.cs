@@ -10,6 +10,7 @@ using Tokonomy.Llm.Providers;
 using Tokonomy.Runtime.Git;
 using Tokonomy.Runtime.Ledger;
 using Tokonomy.Runtime.Orchestration;
+using Tokonomy.Runtime.Orchestration.Estimates;
 using Tokonomy.Runtime.Process;
 
 namespace Tokonomy.Cli.Commands;
@@ -31,6 +32,10 @@ public sealed class PlanSettings : CommonSettings
     [CommandOption("--no-questions")]
     [Description("Never let the architect ask clarifying questions; it plans with its own assumptions.")]
     public bool NoQuestions { get; init; }
+
+    [CommandOption("--explain-estimate")]
+    [Description("Show estimation assumptions and per-unit breakdown.")]
+    public bool ExplainEstimate { get; init; }
 }
 
 public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner runner, Services services) : AsyncCommand<PlanSettings>
@@ -50,8 +55,69 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         }
 
         ShowPlan(config, runId!, planned);
+        var (_, quit) = ResolveModeWithEstimateScreen(config, runId!, planned, settings);
+        if (quit)
+        {
+            console.MarkupLine($"Plan saved. Choose a mode later with [bold]tokonomy run --plan {runId}[/]");
+            return ExitCodes.Ok;
+        }
+
         console.MarkupLine($"Next: [bold]tokonomy run[/] (or tokonomy run --plan {runId})");
         return ExitCodes.Ok;
+    }
+
+    internal (ExecutionMode? Mode, bool Quit) ResolveModeWithEstimateScreen(
+        Tokonomy.Runtime.Config.TokonomyConfig config, string runId, PlannedTask planned, PlanSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(settings.Strategy))
+        {
+            return (null, false);
+        }
+
+        var prices = Services.LoadPrices(config);
+        using var ledger = new SqliteLedger(config.LedgerPath);
+        var estimate = RunEstimator.Estimate(planned.Contract, config.Policy, prices, ledger, config.RepoRoot, planned.ArchitectUsd);
+
+        if (!string.IsNullOrWhiteSpace(settings.Mode))
+        {
+            var explicitMode = ExecutionModes.Parse(settings.Mode);
+            if (settings.ExplainEstimate && !settings.Json)
+            {
+                Ui.EstimateScreen(console, estimate, planned.ArchitectUsd, planned.CostEstimated);
+                Ui.ExplainEstimate(console, estimate);
+            }
+
+            return (explicitMode, false);
+        }
+
+        if (!settings.Json && !settings.NoQuestions && Ui.IsInteractive(console))
+        {
+            var picked = Ui.AskModeFromEstimate(console, estimate, planned.ArchitectUsd, planned.CostEstimated, settings.ExplainEstimate);
+            if (picked is null)
+            {
+                return (null, true);
+            }
+
+            var artifacts = new RunArtifacts(config.ConfigDirectory, runId);
+            if (File.Exists(artifacts.PlanPath))
+            {
+                var saved = RunArtifacts.LoadPlan(artifacts.PlanPath);
+                artifacts.SavePlan(saved with { Mode = picked.Value.ToWire(), Strategy = picked.Value.ToWire() });
+            }
+
+            var arch = config.Policy.Models.Architect;
+            var worker = picked.Value == ExecutionMode.Solo ? arch : config.Policy.Models.Worker;
+            ledger.SetRunContext(runId, picked.Value.ToWire(), arch, worker, config.Policy.ExtraTests);
+            return (picked, false);
+        }
+
+        if (settings.ExplainEstimate && !settings.Json)
+        {
+            Ui.EstimateScreen(console, estimate, planned.ArchitectUsd, planned.CostEstimated);
+            Ui.ExplainEstimate(console, estimate);
+        }
+
+        return (ExecutionModes.Parse(config.Policy.DefaultMode), false);
     }
 
     internal void ShowPlan(Tokonomy.Runtime.Config.TokonomyConfig config, string runId, PlannedTask planned)
@@ -74,6 +140,7 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         Tokonomy.Runtime.Config.TokonomyConfig config, PlanSettings settings, CancellationToken cancellationToken)
     {
         ExecutionMode? chosenMode = null;
+        ExecutionMode defaultMode = ExecutionMode.Review;
         Strategy strategy;
         if (!string.IsNullOrWhiteSpace(settings.Strategy))
         {
@@ -89,7 +156,6 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         }
         else
         {
-            ExecutionMode defaultMode;
             try
             {
                 defaultMode = ExecutionModes.Parse(config.Policy.DefaultMode);
@@ -110,11 +176,7 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
 
                 chosenMode = parsedMode;
             }
-            else if (!settings.Json && !settings.NoQuestions && Ui.IsInteractive(console))
-            {
-                chosenMode = Ui.AskMode(console, defaultMode);
-            }
-            else
+            else if (settings.Json || settings.NoQuestions || !Ui.IsInteractive(console))
             {
                 chosenMode = defaultMode;
             }
@@ -122,7 +184,9 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
             strategy = Strategy.Default;
         }
 
-        var workerIsStrong = chosenMode is { } cm ? Tokonomy.Runtime.Orchestration.Mode.For(cm).WorkerIsStrong : strategy.WorkerIsStrong;
+        var workerIsStrong = chosenMode is { } cm
+            ? Tokonomy.Runtime.Orchestration.Mode.For(cm).WorkerIsStrong
+            : !string.IsNullOrWhiteSpace(settings.Strategy) ? strategy.WorkerIsStrong : Tokonomy.Runtime.Orchestration.Mode.For(defaultMode).WorkerIsStrong;
         var models = config.Policy.Models;
         if (string.IsNullOrWhiteSpace(models.Architect) || (!workerIsStrong && string.IsNullOrWhiteSpace(models.Worker)))
         {
@@ -152,8 +216,11 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         ledger.StartRun(new RunRecord
         {
             Id = runId,
-            Strategy = chosenMode?.ToWire() ?? strategy.Id,
+            Strategy = chosenMode?.ToWire() ?? (!string.IsNullOrWhiteSpace(settings.Strategy) ? strategy.Id : defaultMode.ToWire()),
             Mode = chosenMode?.ToWire(),
+            ArchitectModel = models.Architect,
+            WorkerModel = workerIsStrong ? models.Architect : models.Worker,
+            ExtraTests = config.Policy.ExtraTests,
             TaskId = Slug(settings.Task),
             Repo = config.RepoRoot,
             BaseSha = baseSha,
@@ -195,7 +262,7 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         {
             RunId = runId,
             Task = settings.Task,
-            Strategy = chosenMode?.ToWire() ?? strategy.Id,
+            Strategy = chosenMode?.ToWire() ?? (!string.IsNullOrWhiteSpace(settings.Strategy) ? strategy.Id : defaultMode.ToWire()),
             Mode = chosenMode?.ToWire(),
             BaseSha = baseSha,
             Created = DateTimeOffset.UtcNow,
@@ -206,6 +273,9 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
 
         if (settings.Json)
         {
+            var estimate = string.IsNullOrWhiteSpace(settings.Strategy)
+                ? RunEstimator.Estimate(planned.Contract, config.Policy, prices, ledger, config.RepoRoot, planned.ArchitectUsd)
+                : null;
             Output.Json(console, new
             {
                 run_id = runId,
@@ -217,6 +287,7 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
                 readiness = planned.Assessment.Readiness.ToString(),
                 issues = planned.Assessment.Issues.Select(i => new { level = i.Level.ToString(), i.Code, unit = i.UnitId, i.Message, i.Blocking }),
                 critique = planned.Critique,
+                estimate,
                 contract = planned.Contract,
             });
         }
