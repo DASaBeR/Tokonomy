@@ -28,7 +28,7 @@ public static class GateExecutionFactory
     /// <summary>Throws <see cref="GateIsolationUnavailableException"/> with a diagnostic when no usable provider is configured.</summary>
     public static IGateExecutionProvider Create(
         GateExecutionConfig? config, IProcessRunner runner, string repoRoot, IEnumerable<IReadOnlyList<string>> commands,
-        IReadOnlyCollection<string> alsoRemoveEnv, string? worktreeRoot = null, string? storeRoot = null)
+        IReadOnlyCollection<string> alsoRemoveEnv, string? storeRoot = null)
     {
         if (config is null)
         {
@@ -44,14 +44,14 @@ public static class GateExecutionFactory
                 var root = storeRoot ?? GateEnvStore.DefaultRoot();
                 if (storeRoot is null)
                 {
-                    var problems = WorktreeRoot.Validate(root, repoRoot);
+                    var problems = HostPathGuard.ValidateSandboxRoot(root, repoRoot);
                     if (problems.Count > 0)
                     {
                         throw new GateIsolationUnavailableException($"gate environment folder {root ?? "(unknown)"} is unsafe: {string.Join("; ", problems)}");
                     }
                 }
 
-                var refuse = new[] { root!, WorktreeRoot.Effective(worktreeRoot, repoRoot) ?? "" }.Where(p => p.Length > 0);
+                var refuse = string.IsNullOrEmpty(root) ? Array.Empty<string>() : [root];
                 var (toolchains, toolProblems) = Toolchains.Resolve(config, commands, repoRoot, refuse);
                 if (toolProblems.Count > 0)
                 {

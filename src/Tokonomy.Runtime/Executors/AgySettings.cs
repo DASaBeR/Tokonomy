@@ -87,18 +87,17 @@ public static partial class AgySettings
         deny.Add($"write_file({Path.Combine(root, ".tokonomy")})");
 
         // Links that lead outside the worktree (from the repository or a prepare step) are followed by agy's file
-        // tools, because its permission check is lexical; deny the link paths themselves. Ignored content is denied
-        // for writing, because changes there are invisible in the diff.
+        // tools, because its permission check is lexical; deny the link paths themselves. Ignored content and secrets
+        // are denied for both reading and writing (unless allowed by worker_read_allow).
         const int maxRestrictions = 300;
-        var restricted = 0;
-        foreach (var r in restrictions ?? [])
+        var collapsed = CollapseRestrictions(restrictions ?? [], maxRestrictions);
+        if (collapsed.TruncatedCount > 0)
         {
-            if (restricted++ >= maxRestrictions)
-            {
-                notes.Add($"more than {maxRestrictions} restricted paths; the rest are not denied explicitly (changes there are still detected after the attempt)");
-                break;
-            }
+            notes.Add($"more than {maxRestrictions} restricted paths ({collapsed.TruncatedCount} omitted after directory collapse); changes there are still detected after the attempt");
+        }
 
+        foreach (var r in collapsed.Items)
+        {
             var full = Path.Combine(root, r.RelativePath.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
             deny.Add($"write_file({full})");
             if (r.DenyRead)
@@ -127,7 +126,7 @@ public static partial class AgySettings
             if (AgyRunInterpreter.Inside(temp, root))
             {
                 // A deny on the temp directory would also deny the worktree (deny wins over allow, by path prefix).
-                notes.Add($"the worktree is inside the temp directory ({temp}), which agy lets any run read and write: a worker can read and modify other runs' worktrees. Set isolation.worktree_root outside temp.");
+                notes.Add($"the workspace is inside the temp directory ({temp}), which agy lets any run read and write: a worker can read and modify files there.");
             }
             else
             {
@@ -146,6 +145,65 @@ public static partial class AgySettings
         var json = JsonSerializer.Serialize(new { permissions = new { allow, deny } }, Indented);
         var deniedPaths = deny.Select(d => FileRule().Match(d)).Where(m => m.Success).Select(m => m.Groups[1].Value).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         return new AgySettingsFile(json, commands, notes) { DeniedPaths = deniedPaths };
+    }
+
+    internal static (List<PathRestriction> Items, int TruncatedCount) CollapseRestrictions(
+        IEnumerable<PathRestriction> restrictions, int maxEntries)
+    {
+        var list = restrictions
+            .GroupBy(r => r.RelativePath.TrimEnd('/'), StringComparer.OrdinalIgnoreCase)
+            .Select(g => new PathRestriction(
+                g.First().RelativePath,
+                g.Any(x => x.DenyRead),
+                g.First().Reason))
+            .OrderBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (list.Count <= maxEntries)
+        {
+            return (list, 0);
+        }
+
+        // Collapse multiple files sharing a subdirectory into one directory-level rule (deepest/most-populated parents first)
+        // so secret coverage stays intact within the 300-rule limit.
+        while (list.Count > maxEntries)
+        {
+            var candidateGroup = list
+                .Where(r => r.RelativePath.TrimEnd('/').Contains('/', StringComparison.Ordinal))
+                .GroupBy(r =>
+                {
+                    var trimmed = r.RelativePath.TrimEnd('/');
+                    var slash = trimmed.LastIndexOf('/');
+                    return trimmed[..slash];
+                }, StringComparer.OrdinalIgnoreCase)
+                .Where(g => g.Count() >= 2)
+                .OrderByDescending(g => g.Count())
+                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+
+            if (candidateGroup is null)
+            {
+                break;
+            }
+
+            var dirRule = new PathRestriction(
+                candidateGroup.Key + "/",
+                candidateGroup.Any(x => x.DenyRead),
+                "collapsed directory restriction");
+            list = list
+                .Where(r => !candidateGroup.Contains(r))
+                .Append(dirRule)
+                .OrderBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        if (list.Count <= maxEntries)
+        {
+            return (list, 0);
+        }
+
+        var omitted = list.Count - maxEntries;
+        return (list.Take(maxEntries).ToList(), omitted);
     }
 
     [GeneratedRegex(@"^(?:read_file|write_file)\((.*)\)$", RegexOptions.Singleline)]

@@ -6,6 +6,7 @@ using Tokonomy.Core.Config;
 using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Supervision;
+using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Git;
 
@@ -312,6 +313,230 @@ public sealed partial class RunOrchestrator
             default:
                 await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
                 return new DecisionLoopStep(DecisionLoopAction.Stop, $"stopped by human decision ({decision.Id}): {contextText}");
+        }
+    }
+
+    internal sealed record PreRunExecutorResult(
+        bool Ok, bool AwaitingDecision, string VerificationStatus, string? ConsentDetail, string? Error);
+
+    internal sealed record PreRunDirtyResult(
+        bool Ok, bool AwaitingDecision, string Choice, string? StashRef, string BaseSha, string? Error);
+
+    internal enum UserEditOutcome { Continue, Kept, Discarded, Paused, Stopped }
+
+    internal sealed record UserEditStep(UserEditOutcome Outcome, string? Note = null, IReadOnlyList<string>? KeptFiles = null);
+
+    private async Task<PreRunExecutorResult> EnsureLiveExecutorConsentAsync(RunRequest request, IRunObserver observer, CancellationToken ct)
+    {
+        var report = ExecutorVerificationStore.Evaluate(
+            request.ExecutorName,
+            request.Executor,
+            request.ExecutorDetectedVersion,
+            request.ExecutorVerificationPath);
+        var verificationStatus = report.IsVerifiedForLiveWorkspace
+            ? $"verified ({report.DetectedVersion ?? "unknown"})"
+            : $"unverified ({report.Reason})";
+
+        if (report.IsVerifiedForLiveWorkspace)
+        {
+            return new PreRunExecutorResult(true, false, verificationStatus, null, null);
+        }
+
+        observer.Warning($"Executor '{request.ExecutorName}' is unverified for live-workspace secret protection: {report.Reason}");
+        var requireConsent = executorFactory is null || request.EnforceLiveWorkspaceConsents;
+        if (!requireConsent)
+        {
+            return new PreRunExecutorResult(true, false, verificationStatus, "test-bypass", null);
+        }
+
+        if (ConsentsStore.HasExecutorConsent(request.Artifacts.ConfigDirectory, request.ExecutorName, report.DetectedVersion))
+        {
+            return new PreRunExecutorResult(true, false, verificationStatus,
+                $"consented in .tokonomy/consents.yaml (version {report.DetectedVersion ?? "unknown"})", null);
+        }
+
+        var answered = (request.Resume?.Decisions ?? ledger.ListDecisions(request.RunId))
+            .FirstOrDefault(r => r.Decision.Type == DecisionType.ExecutorConsent && r.Answer is not null);
+        DecisionAnswer? answer = answered?.Answer;
+        PendingDecision decision;
+        if (answer is null)
+        {
+            var seq = ledger.ListDecisions(request.RunId).Count + 1;
+            decision = new PendingDecision(
+                string.Create(CultureInfo.InvariantCulture, $"dec_{request.RunId}_{seq}"),
+                request.RunId,
+                null,
+                DecisionType.ExecutorConsent,
+                $"Executor '{request.ExecutorName}' ({report.DetectedVersion ?? "unknown version"}) has not passed live secret-deny verification ({report.Reason}). Allow running it in the live workspace for this repository?",
+                [
+                    new DecisionOption("approve", "Allow in this repository", "Record consent in .tokonomy/consents.yaml for this executor version and continue"),
+                    new DecisionOption("abort", "Abort run", "Stop before running the worker in your repository"),
+                ],
+                DefaultOptionId: "abort",
+                SecuritySensitive: true,
+                _clock.UtcNow);
+            answer = await RaisePreRunDecisionAsync(request, decision, ct);
+            if (answer is null)
+            {
+                return new PreRunExecutorResult(false, true, verificationStatus, null,
+                    $"executor consent required ({decision.Id}); answer with `tokonomy decide {decision.Id} approve`");
+            }
+        }
+
+        if (answer.OptionId == "approve")
+        {
+            ConsentsStore.RecordExecutorConsent(request.Artifacts.ConfigDirectory, request.ExecutorName, report.DetectedVersion, report.Reason);
+            return new PreRunExecutorResult(true, false, verificationStatus,
+                $"consented by {answer.Source.Display()} (version {report.DetectedVersion ?? "unknown"})", null);
+        }
+
+        return new PreRunExecutorResult(false, false, verificationStatus, null,
+            $"aborted: executor '{request.ExecutorName}' is unverified for live-workspace secret protection");
+    }
+
+    private async Task<PreRunDirtyResult> HandleDirtyWorkspaceAsync(RunRequest request, CancellationToken ct)
+    {
+        var dirty = await RunWorkspace.DirtyStatusAsync(_git, request.RepoRoot, ct);
+        if (!dirty.IsDirty)
+        {
+            return new PreRunDirtyResult(true, false, "clean", null, request.BaseSha, null);
+        }
+
+        var existing = (request.Resume?.Decisions ?? ledger.ListDecisions(request.RunId))
+            .FirstOrDefault(r => r.Decision.Type == DecisionType.DirtyWorkspace && r.Answer is not null);
+        var answer = existing?.Answer;
+        if (answer is null)
+        {
+            var seq = ledger.ListDecisions(request.RunId).Count + 1;
+            var decision = new PendingDecision(
+                string.Create(CultureInfo.InvariantCulture, $"dec_{request.RunId}_{seq}"),
+                request.RunId,
+                null,
+                DecisionType.DirtyWorkspace,
+                $"Working tree has uncommitted changes before starting live run: {dirty.Summary}. Choose how to handle them before creating branch tokonomy/{request.RunId}.",
+                [
+                    new DecisionOption("commit", "Commit changes", "Commit uncommitted changes on the current branch with a commit message"),
+                    new DecisionOption("stash", "Stash changes (--include-untracked)", "Save changes to git stash and restore them after the run finishes"),
+                    new DecisionOption("abort", "Abort", "Stop without modifying your working tree"),
+                ],
+                DefaultOptionId: "abort",
+                SecuritySensitive: true,
+                _clock.UtcNow);
+            answer = await RaisePreRunDecisionAsync(request, decision, ct);
+            if (answer is null)
+            {
+                return new PreRunDirtyResult(false, true, "pending", null, request.BaseSha,
+                    $"dirty workspace requires a decision ({decision.Id}); answer with `tokonomy decide {decision.Id} <commit|stash|abort>`");
+            }
+        }
+
+        switch (answer.OptionId)
+        {
+            case "commit":
+            {
+                var message = string.IsNullOrWhiteSpace(answer.Detail)
+                    ? $"tokonomy({request.RunId}): uncommitted changes before run"
+                    : answer.Detail.Trim();
+                var newBaseSha = await RunWorkspace.CommitDirtyAsync(_git, request.RepoRoot, message, ct);
+                return new PreRunDirtyResult(true, false, "commit", null, newBaseSha, null);
+            }
+            case "stash":
+            {
+                var stashRef = await RunWorkspace.StashDirtyAsync(_git, request.RepoRoot, request.RunId, ct);
+                return new PreRunDirtyResult(true, false, "stash", stashRef, request.BaseSha, null);
+            }
+            default:
+                return new PreRunDirtyResult(false, false, "abort", null, request.BaseSha,
+                    $"aborted because working tree has uncommitted changes ({dirty.Summary})");
+        }
+    }
+
+    private async Task<DecisionAnswer?> RaisePreRunDecisionAsync(RunRequest request, PendingDecision decision, CancellationToken ct)
+    {
+        var audit = new DecisionAuditLog(request.Artifacts.ConfigDirectory, request.RepoRoot, runner);
+        ledger.RecordPendingDecision(decision);
+        audit.RecordCreated(decision);
+        ledger.RecordEvent(request.RunId, _clock.UtcNow, "decision_requested", JsonSerializer.Serialize(new
+        {
+            decision_id = decision.Id,
+            unit_id = (string?)null,
+            type = decision.Type.ToString(),
+            security_sensitive = DecisionSecurity.IsSecuritySensitive(decision),
+        }, RunArtifacts.JsonOptions));
+        request.Artifacts.Append("decision_requested", new { decision.Id, type = decision.Type.ToString(), decision.Context });
+
+        var answer = await _decisionGate.RequestAsync(decision, ct);
+        if (answer is null)
+        {
+            request.Artifacts.SavePlanState(new Core.Planning.PlanManager(request.Contract).Snapshot());
+            request.Artifacts.SaveRunState(new RunState
+            {
+                RunId = request.RunId,
+                Phase = RunPhases.AwaitingDecision,
+                PendingDecisionId = decision.Id,
+                Updated = _clock.UtcNow,
+            });
+            return null;
+        }
+
+        ledger.RecordDecisionAnswer(answer);
+        audit.RecordAnswered(decision, answer, "answered");
+        ledger.RecordEvent(request.RunId, _clock.UtcNow, "decision_answered", JsonSerializer.Serialize(new
+        {
+            decision_id = decision.Id,
+            option_id = answer.OptionId,
+            source = answer.Source.Display(),
+        }, RunArtifacts.JsonOptions));
+        request.Artifacts.Append("decision_answered", new { decision.Id, answer.OptionId });
+        return answer;
+    }
+
+    internal async Task<UserEditStep> CheckUserEditsAsync(
+        RunContext ctx, string? unitId, string? unitStart, IReadOnlySet<string>? ignorePaths, CancellationToken ct)
+    {
+        var delta = await ctx.Watch.DetectUserEditsAsync(ct, ignorePaths);
+        if (!delta.Any)
+        {
+            return new UserEditStep(UserEditOutcome.Continue);
+        }
+
+        var files = delta.AllFiles;
+        var summary = string.Join(", ", files.Take(6)) + (files.Count > 6 ? $" (+{files.Count - 6} more)" : "");
+        var decision = new PendingDecision(
+            NextDecisionId(ctx),
+            ctx.Request.RunId,
+            unitId,
+            DecisionType.UserEditDuringRun,
+            $"You changed {summary} during the run.",
+            [
+                new DecisionOption("keep", "Keep your change(s)", "Keep your edits; the worker sees them and attempt resets preserve them"),
+                new DecisionOption("discard", "Discard your change(s)", "Restore tracked files and delete untracked edits to match the run state"),
+                new DecisionOption("stop", "Stop the run", "Stop cleanly without discarding your edits"),
+            ],
+            DefaultOptionId: "keep",
+            SecuritySensitive: false,
+            _clock.UtcNow);
+
+        // Pass unitStart: null so RaiseDecisionAsync does NOT reset the user's own edits when deciding later.
+        var answer = await RaiseDecisionAsync(ctx, decision, attemptPatch: null, unitId, unitStart: null, ct);
+        if (answer is null)
+        {
+            return new UserEditStep(UserEditOutcome.Paused, $"paused for user edit decision ({decision.Id}) on {summary}");
+        }
+
+        switch (answer.OptionId)
+        {
+            case "keep":
+                ctx.Workspace.KeepUntrackedPaths(delta.CreatedOrModifiedUntracked);
+                await ctx.Watch.AcceptCurrentHashesAsync(ct);
+                return new UserEditStep(UserEditOutcome.Kept, $"kept user edit(s): {summary}", files);
+            case "discard":
+                await ctx.Workspace.RestoreTrackedFilesAsync(delta.ModifiedOrDeletedTracked, ct);
+                await ctx.Workspace.DeleteUntrackedFilesAsync(delta.CreatedOrModifiedUntracked, ct);
+                await ctx.Watch.AcceptCurrentHashesAsync(ct);
+                return new UserEditStep(UserEditOutcome.Discarded, $"discarded user edit(s): {summary}");
+            default:
+                return new UserEditStep(UserEditOutcome.Stopped, $"stopped due to user edit(s): {summary}");
         }
     }
 }

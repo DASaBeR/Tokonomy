@@ -20,12 +20,8 @@ public sealed class BuildSettings : CommonSettings
     public bool Yes { get; init; }
 
     [CommandOption("--merge")]
-    [Description("Merge the result into your current branch when the build passes, without asking.")]
+    [Description("Merge the result into your original branch when the build passes, without asking.")]
     public bool Merge { get; init; }
-
-    [CommandOption("--keep-worktree")]
-    [Description("Keep the run worktree on disk for inspection (the run branch is always kept).")]
-    public bool KeepWorktree { get; init; }
 
     [CommandOption("-m|--mode <MODE>")]
     [Description("Execution mode: solo, review (default), or supervise.")]
@@ -151,55 +147,20 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
         {
             Plan = runId,
             Config = config.ConfigDirectory,
-            KeepWorktree = settings.KeepWorktree,
             Mode = selectedMode?.ToWire() ?? settings.Mode,
             ExtraTests = settings.ExtraTests,
             ReportsDir = settings.ReportsDir,
             OnUnitFailure = settings.OnUnitFailure,
             AllowEscalation = settings.AllowEscalation,
             ExplainEstimate = settings.ExplainEstimate,
+            Merge = settings.Merge,
         };
-        var (runExit, outcome) = await new RunCommand(console, runner, services).RunPlanAsync(config, runSettings, quietHeader: true, cancellationToken);
-        if (outcome is null || outcome.Status != RunStatus.Pass)
+        var runCmd = new RunCommand(console, runner, services);
+        var (runExit, outcome) = await runCmd.RunPlanAsync(config, runSettings, quietHeader: true, askEndOfRunBranch: !settings.Yes, cancellationToken);
+        if (outcome is null || outcome.Status is not (RunStatus.Pass or RunStatus.PassWithBlocked))
         {
             console.MarkupLine($"Look closer with [bold]tokonomy report {runId}[/]. The work so far is on branch [bold]{Markup.Escape(outcome?.Branch ?? "")}[/].");
             return runExit;
-        }
-
-        // 5. Bring it into the project.
-        var merge = settings.Merge || (!settings.Yes && Ui.IsInteractive(console) &&
-                                       console.Confirm($"Merge [bold]{Markup.Escape(outcome.Branch)}[/] into your current branch now?", true));
-        if (!merge)
-        {
-            console.MarkupLine($"Merge it when you are ready: [bold]git merge {Markup.Escape(outcome.Branch)}[/]");
-            return (int)RunExitCodeMapper.FromStatus(outcome.Status);
-        }
-
-        try
-        {
-            var before = await git.HeadAsync(config.RepoRoot, cancellationToken);
-            await git.RunAsync(config.RepoRoot, ["merge", "--no-edit", outcome.Branch], cancellationToken);
-            var changed = (await git.RunAsync(config.RepoRoot, ["diff", "--name-only", before, "HEAD"], cancellationToken))
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(f => !f.StartsWith("acceptance/", StringComparison.Ordinal))
-                .ToList();
-            Ui.Done(console, $"Merged. {changed.Count} file(s) added or changed:");
-            foreach (var file in changed.Take(12))
-            {
-                Ui.Note(console, file);
-            }
-
-            if (changed.Count > 12)
-            {
-                Ui.Note(console, $"... and {changed.Count - 12} more");
-            }
-        }
-        catch (GitException ex)
-        {
-            Ui.Problem(console, "The merge did not go through, so nothing was changed in your project.");
-            Ui.Note(console, ex.Message);
-            console.MarkupLine($"Do it by hand when ready: [bold]git merge {Markup.Escape(outcome.Branch)}[/]");
-            await git.RunAsync(config.RepoRoot, ["merge", "--abort"], cancellationToken, allowFailure: true);
         }
 
         return (int)RunExitCodeMapper.FromStatus(outcome.Status);

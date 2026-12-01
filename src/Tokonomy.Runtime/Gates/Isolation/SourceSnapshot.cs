@@ -68,10 +68,15 @@ public static class SourceSnapshot
         return new Result(files, total);
     }
 
-    /// <summary>Tokonomy's state and git metadata never enter an environment, whatever a file list says.</summary>
+    /// <summary>Tokonomy's state, git metadata, and built-in secret files never enter an environment, whatever a file list says.</summary>
     public static bool IsExcluded(string relative)
     {
         var first = relative.Replace('\\', '/').Split('/', 2)[0];
-        return first.Equals(".git", StringComparison.OrdinalIgnoreCase) || first.Equals(".tokonomy", StringComparison.OrdinalIgnoreCase);
+        if (first.Equals(".git", StringComparison.OrdinalIgnoreCase) || first.Equals(".tokonomy", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return Tokonomy.Runtime.Executors.SecretPatterns.IsSecretFileName(relative, isIgnored: false);
     }
 }

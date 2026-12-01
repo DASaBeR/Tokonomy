@@ -157,9 +157,7 @@ public class ModeComponentsTests
     {
         using var repo = new TestGitRepo(("tracked.txt", "base\n"), (".gitignore", ".env\nignored.log\n"));
         var git = new GitCli(new ProcessRunner());
-        using var tmp = new TempDir();
-        var wtPath = Path.Combine(tmp.Path, "wt");
-        var ws = await RunWorkspace.CreateAsync(git, repo.Path, "r-blocked", repo.Head, CancellationToken.None, wtPath);
+        var ws = await RunWorkspace.CreateAsync(git, repo.Path, "r-blocked", repo.Head, CancellationToken.None);
         try
         {
             var start = await ws.HeadAsync(CancellationToken.None);
@@ -183,7 +181,7 @@ public class ModeComponentsTests
         }
         finally
         {
-            await ws.RemoveAsync(CancellationToken.None);
+            await ws.SwitchToOriginalBranchAsync(CancellationToken.None);
         }
     }
 

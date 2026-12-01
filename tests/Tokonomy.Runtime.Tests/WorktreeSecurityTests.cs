@@ -261,32 +261,25 @@ public class WorktreeGuardLinkTests
 
 public class RunWorkspaceSecurityTests
 {
-    // TempDir lives under temp, which the default validation rightly refuses; these tests exercise the workspace
-    // mechanics with an explicit location instead.
-    private static async Task<(TestRepo Repo, RunWorkspace Workspace)> NewWorkspaceAt(string location)
+    private static async Task<(TestRepo Repo, RunWorkspace Workspace)> NewWorkspace()
     {
-        // "store" is ignored, like node_modules: links a dependency install leaves there survive `git clean`.
+        // "store" is ignored, like node_modules: links a dependency install leaves there stay protected.
         var repo = new TestRepo(("app.txt", "v1\n"), (".gitignore", "store\n"));
-        var ws = await RunWorkspace.CreateAsync(new GitCli(new ProcessRunner()), repo.Path, "run-sec", repo.Head, default, location: location);
+        var ws = await RunWorkspace.CreateAsync(new GitCli(new ProcessRunner()), repo.Path, "run-sec", repo.Head, default);
         return (repo, ws);
     }
 
     [Fact]
-    public async Task Removing_a_worktree_never_deletes_what_a_junction_inside_points_to()
+    public async Task In_place_workspace_uses_repo_root_and_switches_back_cleanly()
     {
-        using var scratch = new TempDir();
-        var victim = Path.Combine(scratch.Path, "victim");
-        Directory.CreateDirectory(victim);
-        File.WriteAllText(Path.Combine(victim, "keep.txt"), "precious");
-        var (repo, ws) = await NewWorkspaceAt(Path.Combine(scratch.Path, "wt"));
+        var (repo, ws) = await NewWorkspace();
         using var _ = repo;
-        FsLinks.Directory(Path.Combine(ws.Path, "j"), victim);
+        Assert.Equal(Path.GetFullPath(repo.Path), ws.Path);
+        Assert.Equal("tokonomy/run-sec", ws.Branch);
+        Assert.Equal("tokonomy/run-sec", repo.Git("symbolic-ref", "--short", "HEAD").Trim());
 
-        var warning = await ws.RemoveAsync(default);
-
-        Assert.Null(warning);
-        Assert.False(Directory.Exists(ws.Path));
-        Assert.Equal("precious", File.ReadAllText(Path.Combine(victim, "keep.txt")));   // plain `git worktree remove --force` deletes this
+        await ws.SwitchToOriginalBranchAsync(default);
+        Assert.NotEqual("tokonomy/run-sec", repo.Git("symbolic-ref", "--short", "HEAD").Trim());
     }
 
     [Fact]
@@ -296,7 +289,7 @@ public class RunWorkspaceSecurityTests
         var victim = Path.Combine(scratch.Path, "victim");
         Directory.CreateDirectory(victim);
         File.WriteAllText(Path.Combine(victim, "keep.txt"), "precious");
-        var (repo, ws) = await NewWorkspaceAt(Path.Combine(scratch.Path, "wt"));
+        var (repo, ws) = await NewWorkspace();
         using var _ = repo;
         FsLinks.Directory(Path.Combine(ws.Path, "planted"), victim);
         FsLinks.Directory(Path.Combine(ws.Path, "store"), victim);
@@ -306,20 +299,20 @@ public class RunWorkspaceSecurityTests
         Assert.False(Directory.Exists(Path.Combine(ws.Path, "planted")));
         Assert.True(Directory.Exists(Path.Combine(ws.Path, "store")));
         Assert.Equal("precious", File.ReadAllText(Path.Combine(victim, "keep.txt")));
-        await ws.RemoveAsync(default);
     }
 
     [Fact]
-    public async Task A_rewritten_git_pointer_is_ignored_detected_and_restored()
+    public async Task A_rewritten_git_pointer_in_a_worktree_repo_is_ignored_detected_and_restored()
     {
         using var scratch = new TempDir();
-        var (repo, ws) = await NewWorkspaceAt(Path.Combine(scratch.Path, "wt"));
-        using var _ = repo;
+        using var repo = new TestRepo(("app.txt", "v1\n"), (".gitignore", "store\n"));
+        var subWt = Path.Combine(scratch.Path, "sub-wt");
+        repo.Git("worktree", "add", "--detach", subWt, repo.Head);
+        var ws = await RunWorkspace.CreateAsync(new GitCli(new ProcessRunner()), subWt, "run-sec", repo.Head, default);
         using var other = new TestRepo(("other.txt", "other\n"));
         var otherHead = other.Head;
 
-        // The worker points the worktree at a different repository, then Tokonomy commits and resets. (git marks .git
-        // hidden on Windows; an attacker simply clears that.)
+        // The worker rewrites the worktree's .git pointer at a different repository, then Tokonomy commits and checks.
         File.SetAttributes(Path.Combine(ws.Path, ".git"), FileAttributes.Normal);
         File.WriteAllText(Path.Combine(ws.Path, ".git"), $"gitdir: {Path.Combine(other.Path, ".git")}\n");
         File.WriteAllText(Path.Combine(ws.Path, "app.txt"), "v2\n");
@@ -330,7 +323,6 @@ public class RunWorkspaceSecurityTests
 
         Assert.Contains("rewritten", ws.VerifyGitLink(), StringComparison.Ordinal);
         Assert.Null(ws.VerifyGitLink());                                      // and it was put back
-        await ws.RemoveAsync(default);
     }
 
     [Fact]
@@ -352,81 +344,73 @@ public class RunWorkspaceSecurityTests
     }
 
     [Fact]
-    public async Task A_worktree_location_inside_the_repository_is_refused()
+    public async Task Replacing_git_directory_with_a_link_is_detected()
     {
+        using var scratch = new TempDir();
         using var repo = new TestRepo(("app.txt", "v1\n"));
-        await Assert.ThrowsAsync<UnsafeWorktreeRootException>(() =>
-            RunWorkspace.CreateAsync(new GitCli(new ProcessRunner()), repo.Path, "r", repo.Head, default, location: Path.Combine(repo.Path, "wt")));
-    }
+        var ws = await RunWorkspace.CreateAsync(new GitCli(new ProcessRunner()), repo.Path, "run-sec-link", repo.Head, default);
+        using var other = new TestRepo(("other.txt", "other\n"));
 
-    [Fact]
-    public async Task The_default_root_is_outside_temp_and_is_used_when_nothing_is_configured()
-    {
-        using var repo = new TestRepo(("app.txt", "v1\n"));
-        var ws = await RunWorkspace.CreateAsync(new GitCli(new ProcessRunner()), repo.Path, "r-default", repo.Head, default);
+        var backupGit = Path.Combine(scratch.Path, "git-backup");
+        Directory.Move(Path.Combine(ws.Path, ".git"), backupGit);
+        FsLinks.Directory(Path.Combine(ws.Path, ".git"), Path.Combine(other.Path, ".git"));
         try
         {
-            Assert.StartsWith(WorktreeRoot.Default()!, ws.Path, StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain(WorktreeRoot.TempDirectories(), t => WorktreeRoot.Overlaps(ws.Path, t));
+            Assert.Contains("link", ws.VerifyGitLink(), StringComparison.Ordinal);
         }
         finally
         {
-            await ws.RemoveAsync(default);
+            if (!Directory.Exists(Path.Combine(ws.Path, ".git")))
+            {
+                Directory.Move(backupGit, Path.Combine(ws.Path, ".git"));
+            }
         }
     }
 }
 
-public class WorktreeRootTests
+public class HostPathGuardTests
 {
     private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     [Fact]
-    public void The_default_root_is_valid() =>
-        Assert.Empty(WorktreeRoot.Validate(WorktreeRoot.Default(), Path.Combine(Path.GetTempPath(), "some-repo")));
+    public void The_default_app_data_dir_sandbox_root_is_valid() =>
+        Assert.Empty(HostPathGuard.ValidateSandboxRoot(Path.Combine(HostPathGuard.DefaultAppDataDir()!, "gate-envs"), Path.Combine(Path.GetTempPath(), "some-repo")));
 
     [Fact]
     public void Temp_and_anything_inside_it_are_refused()
     {
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.GetTempPath(), null));
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.Combine(Path.GetTempPath(), "tokonomy", "wt"), null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.GetTempPath(), null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.Combine(Path.GetTempPath(), "tokonomy", "wt"), null));
     }
 
     [Fact]
     public void A_root_that_contains_temp_is_refused()
     {
         var parentOfTemp = Path.GetDirectoryName(Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar))!;
-        Assert.NotEmpty(WorktreeRoot.Validate(parentOfTemp, null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(parentOfTemp, null));
     }
 
     [Fact]
     public void The_repository_and_its_ancestors_are_refused()
     {
         var repo = Path.Combine(Home, "src", "proj");
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.Combine(repo, "wt"), repo));
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.Combine(Home, "src"), repo));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.Combine(repo, "wt"), repo));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.Combine(Home, "src"), repo));
     }
 
     [Fact]
     public void Home_a_drive_root_and_credential_folders_are_refused()
     {
-        Assert.NotEmpty(WorktreeRoot.Validate(Home, null));
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.GetPathRoot(Home), null));
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.Combine(Home, ".ssh", "wt"), null));
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.Combine(Home, ".gemini", "wt"), null));
-        Assert.NotEmpty(WorktreeRoot.Validate(Path.Combine(Home, ".claude"), null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Home, null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.GetPathRoot(Home), null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.Combine(Home, ".ssh", "wt"), null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.Combine(Home, ".gemini", "wt"), null));
+        Assert.NotEmpty(HostPathGuard.ValidateSandboxRoot(Path.Combine(Home, ".claude"), null));
     }
 
     [Fact]
     public void An_ordinary_folder_under_home_is_fine() =>
-        Assert.Empty(WorktreeRoot.Validate(Path.Combine(Home, "tokonomy-worktrees"), Path.Combine(Home, "src", "proj")));
-
-    [Fact]
-    public void A_relative_root_resolves_against_the_repository_and_is_then_checked()
-    {
-        var repo = Path.Combine(Home, "src", "proj");
-        Assert.Equal(Path.Combine(Home, "src", "wts"), WorktreeRoot.Effective("../wts", repo));
-        Assert.NotEmpty(WorktreeRoot.Validate(WorktreeRoot.Effective("wts", repo), repo));   // inside the repo
-    }
+        Assert.Empty(HostPathGuard.ValidateSandboxRoot(Path.Combine(Home, "tokonomy-sandboxes"), Path.Combine(Home, "src", "proj")));
 
     [Fact]
     public void A_root_reached_through_a_link_into_temp_is_refused()
@@ -436,7 +420,7 @@ public class WorktreeRootTests
         FsLinks.Directory(safeLooking, lab.Outside);
         try
         {
-            Assert.Contains(WorktreeRoot.Validate(Path.Combine(safeLooking, "wt"), null), p => p.Contains("temp", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(HostPathGuard.ValidateSandboxRoot(Path.Combine(safeLooking, "wt"), null), p => p.Contains("temp", StringComparison.OrdinalIgnoreCase));
         }
         finally
         {

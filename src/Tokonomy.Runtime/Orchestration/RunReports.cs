@@ -82,6 +82,8 @@ public sealed record RunSummaryDocument
     public required string BaseSha { get; init; }
     public required string HeadSha { get; init; }
     public string DirtyWorkspaceChoice { get; init; } = "clean";
+    public string? ExecutorVerification { get; init; }
+    public string? ExecutorConsent { get; init; }
     public DateTimeOffset GeneratedAt { get; init; }
     public required RunReportCostEntry Costs { get; init; }
     public IReadOnlyList<RunReportUnitEntry> Units { get; init; } = [];
@@ -374,6 +376,15 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
         sb.AppendLine($"- **Status:** `{doc.Status}` (exit code {doc.ExitCode})");
         sb.AppendLine($"- **Branch:** `{doc.Branch}` (base `{doc.BaseSha}`, head `{doc.HeadSha}`)");
         sb.AppendLine($"- **Dirty workspace choice:** `{doc.DirtyWorkspaceChoice}`");
+        if (!string.IsNullOrWhiteSpace(doc.ExecutorVerification))
+        {
+            sb.AppendLine($"- **Executor verification:** {doc.ExecutorVerification}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(doc.ExecutorConsent))
+        {
+            sb.AppendLine($"- **Executor consent:** {doc.ExecutorConsent}");
+        }
         sb.AppendLine($"- **Total cost:** ${doc.Costs.TotalUsd.ToString("0.0000", CultureInfo.InvariantCulture)} (metered ${doc.Costs.MeteredUsd.ToString("0.0000", CultureInfo.InvariantCulture)}, estimated ${doc.Costs.EstimatedUsd.ToString("0.0000", CultureInfo.InvariantCulture)}{(doc.Costs.HasUnknownCost ? ", includes unpriced calls" : "")})");
         sb.AppendLine();
         sb.AppendLine("## Units");

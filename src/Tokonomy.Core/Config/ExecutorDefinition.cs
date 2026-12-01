@@ -141,4 +141,13 @@ public sealed class ExecutorCapabilities
 
     /// <summary>Whether the executor's LLM traffic can be redirected to Tokonomy's metering proxy.</summary>
     public bool ProxyRoutable { get; set; }
+
+    /// <summary>Whether this executor enforces read-deny rules for git-ignored/secret files in the live workspace.</summary>
+    public bool CanDenyRead { get; set; }
+
+    /// <summary>Whether this executor enforces write-deny rules for protected/ignored files in the live workspace.</summary>
+    public bool CanDenyWrite { get; set; }
+
+    /// <summary>Last executor version verified against the live canary test.</summary>
+    public string? VerifiedVersion { get; set; }
 }

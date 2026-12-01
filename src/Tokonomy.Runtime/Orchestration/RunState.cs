@@ -48,6 +48,24 @@ public sealed record RunState
 
     /// <summary>Structured comments collected from earlier Review-mode units so --resume keeps brief lessons.</summary>
     public IReadOnlyList<RecordedReviewComment> ReviewComments { get; init; } = [];
+
+    /// <summary>Branch active in the repository before Tokonomy checked out <c>tokonomy/&lt;run-id&gt;</c>.</summary>
+    public string? OriginalBranch { get; init; }
+
+    /// <summary>HEAD SHA before Tokonomy created the run branch.</summary>
+    public string? OriginalHead { get; init; }
+
+    /// <summary>Git stash commit SHA created by <c>DirtyWorkspace</c> stash choice, restored after run completion.</summary>
+    public string? PreRunStashRef { get; init; }
+
+    /// <summary>Choice made for pre-run dirty workspace (<c>clean</c>, <c>commit</c>, <c>stash</c>).</summary>
+    public string DirtyWorkspaceChoice { get; init; } = "clean";
+
+    /// <summary>Executor secret-deny verification status recorded at run start.</summary>
+    public string? ExecutorVerificationStatus { get; init; }
+
+    /// <summary>Per-repo executor consent status when an unverified executor was consented.</summary>
+    public string? ExecutorConsent { get; init; }
 }
 
 public sealed record RecordedReviewComment(string UnitId, ReviewComment Comment);

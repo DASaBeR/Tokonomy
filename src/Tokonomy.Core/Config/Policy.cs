@@ -110,15 +110,11 @@ public sealed class IsolationConfig
     /// <summary>Extra environment variable names passed to workers on top of the built-in allowlist.</summary>
     public List<string> WorkerEnvAllow { get; set; } = [];
 
-    /// <summary>Keep the run worktree on disk after the run (the run branch is always kept).</summary>
-    public bool KeepWorktree { get; set; }
-
     /// <summary>
-    /// Directory that holds run worktrees (default: the system temp directory). Set it outside temp for agents that treat
-    /// temp as writable scratch space (Antigravity): otherwise a worker can write into every other run's worktree.
-    /// A relative path is resolved against the repository root.
+    /// Git-ignored paths or globs the worker is explicitly allowed to read in the live workspace (off by default;
+    /// warned in <c>doctor</c>). Never opens <c>.git</c> or <c>.tokonomy</c>.
     /// </summary>
-    public string? WorktreeRoot { get; set; }
+    public List<string> WorkerReadAllow { get; set; } = [];
 }
 
 public sealed class ModelsConfig

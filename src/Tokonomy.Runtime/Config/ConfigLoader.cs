@@ -108,6 +108,15 @@ public static class ConfigLoader
         catch (YamlException ex)
         {
             var message = ex.InnerException?.Message ?? ex.Message;
+            if (message.Contains("Property 'worktree_root'", StringComparison.Ordinal))
+            {
+                message = "isolation.worktree_root was removed: Tokonomy now edits in place on branch tokonomy/<run-id>. Remove this key from policy.yaml.";
+            }
+            else if (message.Contains("Property 'keep_worktree'", StringComparison.Ordinal))
+            {
+                message = "isolation.keep_worktree was removed: Tokonomy now edits in place on branch tokonomy/<run-id>. Remove this key from policy.yaml.";
+            }
+
             issues.Add(new(Severity.Error, path, (int)ex.Start.Line, StripMark(message)));
             return null;
         }
@@ -198,14 +207,16 @@ public static class ConfigLoader
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(policy.Isolation.WorktreeRoot))
+        foreach (var allow in policy.Isolation.WorkerReadAllow)
         {
-            // policy.yaml lives in <repo>/.tokonomy/, so the repository is two levels up.
-            var repo = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(file)));
-            var root = Git.WorktreeRoot.Effective(policy.Isolation.WorktreeRoot, repo ?? Directory.GetCurrentDirectory());
-            foreach (var problem in Git.WorktreeRoot.Validate(root, repo))
+            if (string.IsNullOrWhiteSpace(allow) || Path.IsPathRooted(allow) || allow.Contains("..", StringComparison.Ordinal))
             {
-                yield return new(Severity.Error, file, null, $"isolation.worktree_root: {problem}.");
+                yield return new(Severity.Error, file, null, $"isolation.worker_read_allow entry '{allow}' must be a relative path or glob inside the repository.");
+            }
+            else if (allow.Replace('\\', '/').TrimStart('/') is var norm &&
+                     (norm.StartsWith(".git", StringComparison.OrdinalIgnoreCase) || norm.StartsWith(".tokonomy", StringComparison.OrdinalIgnoreCase)))
+            {
+                yield return new(Severity.Error, file, null, $"isolation.worker_read_allow entry '{allow}' cannot open .git or .tokonomy.");
             }
         }
 

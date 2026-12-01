@@ -78,7 +78,17 @@ public sealed record RunRequest
     /// <summary>Cost already spent on this task (architect planning) that counts against the budget.</summary>
     public decimal AlreadySpentUsd { get; init; }
 
-    public string? WorktreeLocation { get; init; }
+    /// <summary>Enforce per-repo <c>ExecutorConsent</c> even when a test <c>executorFactory</c> is provided.</summary>
+    public bool EnforceLiveWorkspaceConsents { get; init; }
+
+    /// <summary>Optional detected version of <see cref="ExecutorName"/> for live-workspace verification lookup.</summary>
+    public string? ExecutorDetectedVersion { get; init; }
+
+    /// <summary>Optional override path for <c>executor-verification.json</c> (used by tests).</summary>
+    public string? ExecutorVerificationPath { get; init; }
+
+    /// <summary>When true, caller (<c>RunCommand</c>) handles pre-run stash restoration after <c>EndOfRunBranch</c>.</summary>
+    public bool DeferStashRestore { get; init; }
 
     /// <summary>Set by <c>run --resume</c>: continue this interrupted run on its existing branch instead of starting it.</summary>
     public ResumeRequest? Resume { get; init; }
@@ -112,7 +122,10 @@ public sealed record RunOutcome
 {
     public required RunStatus Status { get; init; }
     public required string Branch { get; init; }
-    public string? WorktreePath { get; init; }
+    public string? OriginalBranch { get; init; }
+    public string? PreRunStashRef { get; init; }
+    public bool StashRestored { get; init; }
+    public string? StashRestoreError { get; init; }
     public required string HeadSha { get; init; }
     public required decimal TotalUsd { get; init; }
     public required IReadOnlyList<UnitOutcome> Units { get; init; }
@@ -255,8 +268,8 @@ public sealed partial class RunOrchestrator(
         var budgetLimit = BudgetLimit(policy.Budget, request.AlreadySpentUsd);
         using var budget = new BudgetGuard(budgetLimit, request.AlreadySpentUsd);
 
-        // Where gates run is settled before anything else exists: an unusable provider stops the run here, before a
-        // worktree or a worker, and nothing ever falls back to running gates on the host.
+        // Where gates run is settled before anything else exists: an unusable provider stops the run here, before
+        // touching the repository or running a worker, and nothing ever falls back to running gates on the host.
         IGateExecutionProvider? provider;
         try
         {
@@ -277,18 +290,74 @@ public sealed partial class RunOrchestrator(
             };
         }
 
-        RunWorkspace workspace;
-        if (request.Resume is null)
+        // Pre-run live-workspace checks: executor secret-deny verification/consent and dirty working tree.
+        var execCheck = await EnsureLiveExecutorConsentAsync(request, observer, ct);
+        if (!execCheck.Ok)
         {
-            observer.Stage("Creating worktree");
-            workspace = await RunWorkspace.CreateAsync(_git, request.RepoRoot, request.RunId, request.BaseSha, ct, request.WorktreeLocation, policy.Isolation.WorktreeRoot);
+            var preStatus = execCheck.AwaitingDecision ? RunStatus.AwaitingDecision : RunStatus.Fail;
+            ledger.FinishRun(request.RunId, preStatus, _clock.UtcNow);
+            return new RunOutcome
+            {
+                Status = preStatus,
+                Branch = "",
+                HeadSha = request.BaseSha,
+                TotalUsd = budget.Spent,
+                Units = [],
+                Error = execCheck.Error,
+            };
+        }
+
+        var effectiveBaseSha = request.BaseSha;
+        var dirtyChoice = request.Resume?.RunState?.DirtyWorkspaceChoice ?? "clean";
+        var preRunStashRef = request.Resume?.RunState?.PreRunStashRef;
+        var resumedFromPreRunDecision = request.Resume?.RunState?.Phase == RunPhases.AwaitingDecision
+            && request.Resume.RunState.CurrentUnit is null
+            && request.Resume.RunState.UnitStart is null;
+
+        if (request.Resume is null || resumedFromPreRunDecision)
+        {
+            var dirtyStep = await HandleDirtyWorkspaceAsync(request, ct);
+            if (!dirtyStep.Ok)
+            {
+                var preStatus = dirtyStep.AwaitingDecision ? RunStatus.AwaitingDecision : RunStatus.Fail;
+                ledger.FinishRun(request.RunId, preStatus, _clock.UtcNow);
+                return new RunOutcome
+                {
+                    Status = preStatus,
+                    Branch = "",
+                    HeadSha = request.BaseSha,
+                    TotalUsd = budget.Spent,
+                    Units = [],
+                    Error = dirtyStep.Error,
+                };
+            }
+
+            dirtyChoice = dirtyStep.Choice;
+            preRunStashRef = dirtyStep.StashRef ?? preRunStashRef;
+            effectiveBaseSha = dirtyStep.BaseSha;
+        }
+
+        observer.Warning("Live workspace: files change directly in your project folder; dev servers or hot reload may run them.");
+
+        RunWorkspace workspace;
+        if (request.Resume is null || resumedFromPreRunDecision)
+        {
+            observer.Stage($"Creating live run branch tokonomy/{request.RunId}");
+            workspace = await RunWorkspace.CreateAsync(_git, request.RepoRoot, request.RunId, effectiveBaseSha, ct);
         }
         else
         {
-            observer.Stage("Resuming: attaching a fresh worktree to the run branch");
+            observer.Stage($"Resuming in place on branch tokonomy/{request.RunId}");
             string? salvaged;
-            (workspace, salvaged) = await RunWorkspace.ReattachAsync(_git, request.RepoRoot, request.RunId, request.BaseSha,
-                Path.Combine(artifacts.Directory, "recovery"), ct, request.WorktreeLocation, policy.Isolation.WorktreeRoot);
+            (workspace, salvaged) = await RunWorkspace.ReattachAsync(
+                _git,
+                request.RepoRoot,
+                request.RunId,
+                effectiveBaseSha,
+                Path.Combine(artifacts.Directory, "recovery"),
+                ct,
+                request.Resume.RunState?.OriginalBranch,
+                request.Resume.RunState?.OriginalHead);
             if (salvaged is not null)
             {
                 artifacts.Append("recovery_salvage", new { patch = salvaged });
@@ -296,10 +365,18 @@ public sealed partial class RunOrchestrator(
             }
         }
 
-        artifacts.Append("worktree", new { workspace.Path, workspace.Branch, workspace.BaseSha, resumed = request.Resume is not null });
+        artifacts.Append("workspace", new
+        {
+            workspace.Path,
+            workspace.Branch,
+            workspace.BaseSha,
+            workspace.OriginalBranch,
+            dirty_choice = dirtyChoice,
+            resumed = request.Resume is not null,
+        });
 
         MeteringProxy? proxy = null;
-        var watch = new WorkspaceWatch(workspace);
+        using var watch = new WorkspaceWatch(workspace, policy.Isolation.WorkerReadAllow);
         string? dependencies = null;
         try
         {
@@ -329,12 +406,12 @@ public sealed partial class RunOrchestrator(
             var reports = new RunReports(reportsRoot, request.RunId, policy.KeyVariables);
 
             RecoveryDecision? recovery = null;
-            if (request.Resume is { } rawResume)
+            if (request.Resume is { } rawResume && !resumedFromPreRunDecision)
             {
                 var resume = rawResume.Decisions.Count == 0
                     ? rawResume with { Decisions = ledger.ListDecisions(request.RunId) }
                     : rawResume;
-                recovery = RunRecovery.Reconcile(request.RunId, request.Contract, resume, await workspace.CommitsSinceAsync(request.BaseSha, ct),
+                recovery = RunRecovery.Reconcile(request.RunId, request.Contract, resume, await workspace.CommitsSinceAsync(effectiveBaseSha, ct),
                     ledger.ListAttempts(request.RunId), ledger.ListInterventions(request.RunId), ledger.ListPlanRevisions(request.RunId));
                 artifacts.Append("recovery", new { safe = recovery.Safe, recovery.Problems, recovery.Notes });
                 foreach (var note in recovery.Notes)
@@ -355,7 +432,7 @@ public sealed partial class RunOrchestrator(
                 }
 
                 // Prepare and the baseline belong to the base commit, exactly as in the original run.
-                await workspace.CheckoutDetachedAsync(request.BaseSha, ct);
+                await workspace.CheckoutDetachedAsync(effectiveBaseSha, ct);
             }
 
             if (policy.Prepare.Count > 0)
@@ -406,8 +483,10 @@ public sealed partial class RunOrchestrator(
             if (escaping.Count > 0)
             {
                 artifacts.Append("links", new { escaping = escaping.Select(l => new { l.RelativePath, l.Target }) });
-                observer.Warning($"{escaping.Count} link(s) in the worktree lead outside it ({string.Join(", ", escaping.Take(3).Select(l => l.RelativePath))}); the worker is denied access to them.");
+                observer.Warning($"{escaping.Count} link(s) in the workspace lead outside it ({string.Join(", ", escaping.Take(3).Select(l => l.RelativePath))}); the worker is denied access to them.");
             }
+
+            await watch.CaptureHashBaselineAsync(ct);
 
             // Plan updates may never target the policy, a protected path or the architect's acceptance tests.
             var acceptanceDir = acceptance?.Dir;
@@ -432,6 +511,10 @@ public sealed partial class RunOrchestrator(
                 AcceptanceDir = acceptanceDir,
                 Audit = new DecisionAuditLog(artifacts.ConfigDirectory, request.RepoRoot, runner),
                 DecisionSequence = ledger.ListDecisions(request.RunId).Count,
+                DirtyWorkspaceChoice = dirtyChoice,
+                PreRunStashRef = preRunStashRef,
+                ExecutorVerificationStatus = execCheck.VerificationStatus,
+                ExecutorConsentDetail = execCheck.ConsentDetail,
             };
             if (recovery is not null && !await RestoreAsync(context, recovery, ct))
             {
@@ -568,12 +651,6 @@ public sealed partial class RunOrchestrator(
                 observer.Warning(depsLeft);
             }
 
-            if (!policy.Isolation.KeepWorktree && await workspace.RemoveAsync(CancellationToken.None) is { } leftBehind)
-            {
-                artifacts.Append("cleanup", new { warning = leftBehind });
-                observer.Warning(leftBehind);
-            }
-
             if (ct.IsCancellationRequested)
             {
                 ledger.FinishRun(request.RunId, RunStatus.Error, _clock.UtcNow);
@@ -586,6 +663,18 @@ public sealed partial class RunOrchestrator(
 
         RunOutcome Finish()
         {
+            var stashRestored = false;
+            string? stashError = null;
+            if (!request.DeferStashRestore && !string.IsNullOrWhiteSpace(preRunStashRef)
+                && status is RunStatus.Pass or RunStatus.PassWithBlocked or RunStatus.Fail or RunStatus.AbortedBudget)
+            {
+                (stashRestored, stashError) = RunWorkspace.RestoreStashAsync(_git, request.RepoRoot, preRunStashRef, CancellationToken.None).GetAwaiter().GetResult();
+                if (!stashRestored && stashError is not null)
+                {
+                    observer.Warning(stashError);
+                }
+            }
+
             ledger.FinishRun(request.RunId, status, _clock.UtcNow);
             var head = workspace.HeadAsync(CancellationToken.None).GetAwaiter().GetResult();
             string? reportDir = null;
@@ -601,7 +690,10 @@ public sealed partial class RunOrchestrator(
             {
                 Status = status,
                 Branch = workspace.Branch,
-                WorktreePath = policy.Isolation.KeepWorktree ? workspace.Path : null,
+                OriginalBranch = workspace.OriginalBranch,
+                PreRunStashRef = preRunStashRef,
+                StashRestored = stashRestored,
+                StashRestoreError = stashError,
                 HeadSha = head,
                 TotalUsd = budget.Spent,
                 Units = units,
@@ -760,6 +852,7 @@ public sealed partial class RunOrchestrator(
             }
 
             artifacts.Append("acceptance", new { unit = unit.Id, files = acceptanceFiles.Paths });
+            await ctx.Watch.AcceptCurrentHashesAsync(ct);
         }
 
         var unitStart = await workspace.HeadAsync(ct);
@@ -783,12 +876,12 @@ public sealed partial class RunOrchestrator(
         var shellStep = await EnsureShellApprovalsAsync(ctx, unit, unitStart, ct);
         if (shellStep.Paused)
         {
-            return Done(UnitOutcome.AwaitingDecision, shellStep.Reason!);
+            return await DoneAsync(UnitOutcome.AwaitingDecision, shellStep.Reason!);
         }
 
         if (shellStep.Stopped)
         {
-            return Done(UnitOutcome.Failed, shellStep.Reason!);
+            return await DoneAsync(UnitOutcome.Failed, shellStep.Reason!);
         }
 
         Volatile.Write(ref _currentShellGrant, shellStep.Grant);
@@ -797,16 +890,17 @@ public sealed partial class RunOrchestrator(
         {
             if (resumed.Failed)
             {
-                return Done(UnitOutcome.Failed, resumed.Note);
+                return await DoneAsync(UnitOutcome.Failed, resumed.Note);
             }
 
             if (resumed.Accepted)
             {
-                return Done(UnitOutcome.Accepted, resumed.Note);
+                return await DoneAsync(UnitOutcome.Accepted, resumed.Note);
             }
 
             feedback = resumed.Feedback;
             allowDeps |= resumed.AllowDeps;
+            await ctx.Watch.AcceptCurrentHashesAsync(ct);
         }
 
         SaveRunState(ctx, RunPhases.Unit, unitId, unitStart);
@@ -822,6 +916,24 @@ public sealed partial class RunOrchestrator(
             // The worker always gets the latest approved revision of its unit, never a stale copy.
             unit = ctx.Plan.Unit(unitId);
             state.Attempts++;
+
+            var userEdit = await CheckUserEditsAsync(ctx, unit.Id, unitStart, null, ct);
+            if (userEdit.Outcome == UserEditOutcome.Paused)
+            {
+                return await DoneAsync(UnitOutcome.AwaitingDecision, userEdit.Note!);
+            }
+
+            if (userEdit.Outcome == UserEditOutcome.Stopped)
+            {
+                return await DoneAsync(UnitOutcome.Failed, userEdit.Note!);
+            }
+
+            if (userEdit.Outcome == UserEditOutcome.Kept && userEdit.KeptFiles is { Count: > 0 })
+            {
+                var keptNote = $"User edited and kept: {string.Join(", ", userEdit.KeptFiles)}. Include and preserve those changes.";
+                feedback = string.IsNullOrWhiteSpace(feedback) ? keptNote : feedback + "\n" + keptNote;
+            }
+
             var brief = request.RawPrompt
                 ? new Brief { Prompt = unit.Spec, Body = "", Label = $"{unit.Id}-a{state.Attempts}" }
                 : BriefWriter.Compile(new BriefInput
@@ -997,12 +1109,13 @@ public sealed partial class RunOrchestrator(
                 switch (loopStep.Action)
                 {
                     case DecisionLoopAction.Paused:
-                        return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                        return await DoneAsync(UnitOutcome.AwaitingDecision, loopStep.Note);
                     case DecisionLoopAction.Retry:
                         feedback = loopStep.Feedback;
+                        await ctx.Watch.AcceptCurrentHashesAsync(ct);
                         continue;
                     case DecisionLoopAction.Stop:
-                        return Done(UnitOutcome.Failed, loopStep.Note);
+                        return await DoneAsync(UnitOutcome.Failed, loopStep.Note);
                     case DecisionLoopAction.Approved:
                         if (rawDecision.Trigger == TakeoverTrigger.NewDependency)
                         {
@@ -1025,6 +1138,7 @@ public sealed partial class RunOrchestrator(
             {
                 if (await DecomposeAsync(ctx, unit, decision, diff, gateResults, unitStart, ct) is { } splitNote)
                 {
+                    await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
                     ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
                     return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, splitNote) { Interventions = track.Interventions };
                 }
@@ -1041,10 +1155,12 @@ public sealed partial class RunOrchestrator(
                         feedback = step.Feedback;
                         state.RetryWindowStart = state.Attempts;
                         track.LastFailure = null;
+                        await ctx.Watch.AcceptCurrentHashesAsync(ct);
                         continue;
                     case StepKind.Accepted:
-                        return Done(UnitOutcome.Accepted, step.Note);
+                        return await DoneAsync(UnitOutcome.Accepted, step.Note);
                     case StepKind.Replaced:
+                        await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
                         ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
                         return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, step.Note) { Interventions = track.Interventions };
                     case StepKind.Human:
@@ -1053,23 +1169,24 @@ public sealed partial class RunOrchestrator(
                         switch (loopStep.Action)
                         {
                             case DecisionLoopAction.Paused:
-                                return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                                return await DoneAsync(UnitOutcome.AwaitingDecision, loopStep.Note);
                             case DecisionLoopAction.Retry:
                                 feedback = loopStep.Feedback;
                                 state.RetryWindowStart = state.Attempts;
                                 track.LastFailure = null;
+                                await ctx.Watch.AcceptCurrentHashesAsync(ct);
                                 continue;
                             case DecisionLoopAction.Approved:
                                 break;
                             default:
-                                return Done(UnitOutcome.Failed, loopStep.Note);
+                                return await DoneAsync(UnitOutcome.Failed, loopStep.Note);
                         }
 
                         break;
                     }
                     case StepKind.Failed:
                         await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                        return Done(UnitOutcome.Failed, step.Note);
+                        return await DoneAsync(UnitOutcome.Failed, step.Note);
                 }
 
                 // Proceed: no action (or no usable decision): the deterministic decision stands, with the classic
@@ -1087,7 +1204,7 @@ public sealed partial class RunOrchestrator(
                 ctx.Observer.TakeoverFinished(unit, result.Success, result.Note);
                 if (result.Success)
                 {
-                    return Done(UnitOutcome.Accepted, $"architect takeover: {result.Note}");
+                    return await DoneAsync(UnitOutcome.Accepted, $"architect takeover: {result.Note}");
                 }
 
                 await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
@@ -1101,10 +1218,11 @@ public sealed partial class RunOrchestrator(
                     feedback = $"The architect tried to finish this unit and its fix did not pass: {result.Note}\nThe unit was reset to its start. {decision.Reason}";
                     state.RetryWindowStart = state.Attempts;
                     track.LastFailure = null;
+                    await ctx.Watch.AcceptCurrentHashesAsync(ct);
                     continue;
                 }
 
-                return Done(UnitOutcome.Failed, $"{decision.Reason}; takeover failed: {result.Note}");
+                return await DoneAsync(UnitOutcome.Failed, $"{decision.Reason}; takeover failed: {result.Note}");
             }
 
             switch (decision.Kind)
@@ -1119,11 +1237,13 @@ public sealed partial class RunOrchestrator(
                                 feedback = verdict.Feedback;
                                 state.RetryWindowStart = state.Attempts;
                                 track.LastFailure = null;
+                                await ctx.Watch.AcceptCurrentHashesAsync(ct);
                                 continue;
                             case StepKind.Accepted:
                                 // Accepted by an architect correction the review escalated to (already committed).
-                                return Done(UnitOutcome.Accepted, verdict.Note);
+                                return await DoneAsync(UnitOutcome.Accepted, verdict.Note);
                             case StepKind.Replaced:
+                                await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
                                 ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
                                 return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, verdict.Note) { Interventions = track.Interventions };
                             case StepKind.Human:
@@ -1132,35 +1252,37 @@ public sealed partial class RunOrchestrator(
                                 switch (loopStep.Action)
                                 {
                                     case DecisionLoopAction.Paused:
-                                        return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                                        return await DoneAsync(UnitOutcome.AwaitingDecision, loopStep.Note);
                                     case DecisionLoopAction.Retry:
                                         feedback = loopStep.Feedback;
                                         state.RetryWindowStart = state.Attempts;
                                         track.LastFailure = null;
+                                        await ctx.Watch.AcceptCurrentHashesAsync(ct);
                                         continue;
                                     case DecisionLoopAction.Approved:
                                         await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
-                                        return Done(UnitOutcome.Accepted, loopStep.Note);
+                                        return await DoneAsync(UnitOutcome.Accepted, loopStep.Note);
                                     default:
-                                        return Done(UnitOutcome.Failed, loopStep.Note);
+                                        return await DoneAsync(UnitOutcome.Failed, loopStep.Note);
                                 }
                             }
                             case StepKind.Failed:
                                 await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                                return Done(UnitOutcome.Failed, verdict.Note);
+                                return await DoneAsync(UnitOutcome.Failed, verdict.Note);
                         }
                     }
 
                     await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
-                    return Done(UnitOutcome.Accepted, decision.Reason);
+                    return await DoneAsync(UnitOutcome.Accepted, decision.Reason);
 
                 case DecisionKind.Retry:
                     feedback = BriefWriter.Feedback(decision.Reason, gateResults);
+                    await ctx.Watch.AcceptCurrentHashesAsync(ct);
                     continue;
 
                 default:
                     await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                    return Done(UnitOutcome.Failed, decision.Reason);
+                    return await DoneAsync(UnitOutcome.Failed, decision.Reason);
             }
         }
         }
@@ -1169,8 +1291,13 @@ public sealed partial class RunOrchestrator(
             Volatile.Write(ref _currentShellGrant, ShellGrant.None);
         }
 
-        UnitOutcome Done(string status, string reason)
+        async Task<UnitOutcome> DoneAsync(string status, string reason)
         {
+            if (status != UnitOutcome.AwaitingDecision)
+            {
+                await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
+            }
+
             ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, status, state.Attempts, state.Takeovers);
             return new UnitOutcome(unit.Id, status, state.Attempts, reason) { Interventions = track.Interventions, Review = track.Review };
         }
@@ -1671,7 +1798,7 @@ public sealed partial class RunOrchestrator(
         }
 
         var provider = gateProvider ?? GateExecutionFactory.Create(
-            policy.GateExecution, runner, request.RepoRoot, GateExecutionFactory.Commands(policy), policy.KeyVariables, policy.Isolation.WorktreeRoot);
+            policy.GateExecution, runner, request.RepoRoot, GateExecutionFactory.Commands(policy), policy.KeyVariables);
         var status = await provider.CheckAsync(ct);
         if (!status.Available)
         {

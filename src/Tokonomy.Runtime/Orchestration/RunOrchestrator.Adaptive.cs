@@ -90,6 +90,10 @@ public sealed partial class RunOrchestrator
         public ReviewSummaryReport? ReviewSummary { get; set; }
         public required DecisionAuditLog Audit { get; init; }
         public int DecisionSequence { get; set; }
+        public string DirtyWorkspaceChoice { get; set; } = "clean";
+        public string? PreRunStashRef { get; set; }
+        public string? ExecutorVerificationStatus { get; set; }
+        public string? ExecutorConsentDetail { get; set; }
 
         /// <summary>Adaptive supervision needs escalation and gates: without gates nothing verifies an architect edit.</summary>
         public bool Adaptive => Request.AdaptiveSupervision && Request.AllowEscalation && Request.UseGates;
@@ -734,6 +738,12 @@ public sealed partial class RunOrchestrator
             ConsumedDecisions = ctx.ConsumedDecisions.ToList(),
             BlockedBranches = ctx.BlockedBranches.ToList(),
             ReviewComments = ctx.ReviewComments.ToList(),
+            OriginalBranch = ctx.Workspace.OriginalBranch,
+            OriginalHead = ctx.Workspace.OriginalHead,
+            PreRunStashRef = ctx.PreRunStashRef,
+            DirtyWorkspaceChoice = ctx.DirtyWorkspaceChoice,
+            ExecutorVerificationStatus = ctx.ExecutorVerificationStatus,
+            ExecutorConsent = ctx.ExecutorConsentDetail,
         });
 
     /// <summary>
@@ -756,6 +766,14 @@ public sealed partial class RunOrchestrator
         ctx.AnsweredDecisions = recovery.AnsweredDecisions;
         ctx.BlockedBranches.AddRange(run.BlockedBranches);
         ctx.ReviewComments.AddRange(run.ReviewComments);
+        ctx.PreRunStashRef ??= run.PreRunStashRef;
+        if (!string.IsNullOrWhiteSpace(run.DirtyWorkspaceChoice) && ctx.DirtyWorkspaceChoice == "clean")
+        {
+            ctx.DirtyWorkspaceChoice = run.DirtyWorkspaceChoice;
+        }
+
+        ctx.ExecutorVerificationStatus ??= run.ExecutorVerificationStatus;
+        ctx.ExecutorConsentDetail ??= run.ExecutorConsent;
         var accepted = ContractValidator.Order(ctx.Plan.Current).Where(u => ctx.Plan.ProgressOf(u.Id) == UnitProgress.Accepted).ToList();
         ctx.Completed.AddRange(accepted);
         if (ctx.Gates.Acceptance is { } acceptanceFiles)

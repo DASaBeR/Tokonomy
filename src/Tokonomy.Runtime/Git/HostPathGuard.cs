@@ -1,21 +1,16 @@
 namespace Tokonomy.Runtime.Git;
 
 /// <summary>
-/// Where run worktrees live, and which locations are refused.
-/// <para>
-/// Default: <c>%LOCALAPPDATA%\tokonomy\worktrees</c> on Windows, <c>~/.local/share/tokonomy/worktrees</c> on Linux and
-/// <c>~/Library/Application Support/tokonomy/worktrees</c> on macOS (the platform's local application data folder). It is
-/// predictable, per user, outside the temp directory (which some agents treat as writable scratch space for every run)
-/// and outside the repository (so git, build tools and file watchers in the main checkout never see a worktree).
-/// </para>
+/// Validates host-side working directories (such as <c>gate-envs</c> and mapped toolchains) so sandbox folders and
+/// mapped read-only directories never overlap temp, the repository, home, or credential directories.
 /// </summary>
-public static class WorktreeRoot
+public static class HostPathGuard
 {
     private static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-    /// <summary>The default root, or null when the platform reports no home or local data folder.</summary>
-    public static string? Default()
+    /// <summary>Default local app-data folder for Tokonomy (<c>%LOCALAPPDATA%\tokonomy</c> on Windows).</summary>
+    public static string? DefaultAppDataDir()
     {
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(local))
@@ -29,24 +24,14 @@ public static class WorktreeRoot
             local = Path.Combine(home, ".local", "share");
         }
 
-        return Path.Combine(local, "tokonomy", "worktrees");
+        return Path.Combine(local, "tokonomy");
     }
 
-    /// <summary>The configured root resolved against the repository, or the default.</summary>
-    public static string? Effective(string? configured, string repoRoot) =>
-        string.IsNullOrWhiteSpace(configured)
-            ? Default()
-            : Path.GetFullPath(Environment.ExpandEnvironmentVariables(configured), Path.GetFullPath(repoRoot));
-
-    /// <summary>
-    /// Problems that make <paramref name="root"/> unsafe; empty when it is acceptable. Checked against both the path as
-    /// written and the path with any links in it resolved, so a junction that leads into temp is caught too.
-    /// </summary>
-    public static IReadOnlyList<string> Validate(string? root, string? repoRoot)
+    public static IReadOnlyList<string> ValidateSandboxRoot(string? root, string? repoRoot)
     {
         if (string.IsNullOrWhiteSpace(root))
         {
-            return ["no worktree root: the home / local application data folder is unknown; set isolation.worktree_root"];
+            return ["no gate environment root: the home / local application data folder is unknown"];
         }
 
         var problems = new List<string>();
@@ -84,13 +69,13 @@ public static class WorktreeRoot
         {
             if (Overlaps(root, temp))
             {
-                yield return $"{root} overlaps the temp directory {temp}: agents such as Antigravity let any run read and write temp";
+                yield return $"{root} overlaps the temp directory {temp}";
             }
         }
 
         if (!string.IsNullOrWhiteSpace(repoRoot) && Overlaps(root, Normalize(repoRoot)))
         {
-            yield return $"{root} overlaps the repository {Normalize(repoRoot)}: worktrees must live outside it";
+            yield return $"{root} overlaps the repository {Normalize(repoRoot)}";
         }
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -108,7 +93,6 @@ public static class WorktreeRoot
         }
     }
 
-    /// <summary>True when either path is inside (or equal to) the other.</summary>
     public static bool Overlaps(string a, string b) => InsideOrEqual(a, b) || InsideOrEqual(b, a);
 
     private static bool InsideOrEqual(string inner, string outer) =>
@@ -130,7 +114,7 @@ public static class WorktreeRoot
             yield return t;
             if (RealPath(t) is { } real && !string.Equals(real, t, PathComparison))
             {
-                yield return real;   // e.g. macOS /var -> /private/var
+                yield return real;
             }
         }
     }
@@ -148,7 +132,7 @@ public static class WorktreeRoot
         };
         if (OperatingSystem.IsWindows())
         {
-            folders.Add(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));   // Roaming: app settings and tokens
+            folders.Add(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
         }
         else
         {
@@ -166,10 +150,9 @@ public static class WorktreeRoot
         return folders.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => Normalize(f!)).Distinct(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static string Normalize(string path) =>
+    internal static string Normalize(string path) =>
         Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-    /// <summary>The path with every link in its existing part resolved; the missing tail is appended unchanged.</summary>
     internal static string? RealPath(string path)
     {
         try
@@ -188,7 +171,6 @@ public static class WorktreeRoot
                 existing = parent;
             }
 
-            // Resolve component by component from the top so a link anywhere on the way is followed.
             var root = Path.GetPathRoot(existing)!;
             var current = root;
             foreach (var part in existing[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))

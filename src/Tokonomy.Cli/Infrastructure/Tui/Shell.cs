@@ -106,7 +106,6 @@ internal sealed class Shell(IAnsiConsole console, Func<string[], Task<int>> runC
     private Task<string[]?> AskDoctor() =>
         Task.FromResult(Choose<string[]>("Doctor", [
             ("Check everything", ["doctor"]),
-            ("Check and remove leftover worktrees", ["doctor", "--remove-leftover-worktrees"]),
             ("Check and remove leftover gate sandboxes", ["doctor", "--remove-leftover-gate-environments"]),
         ]));
 

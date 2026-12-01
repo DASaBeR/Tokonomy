@@ -70,6 +70,7 @@ public sealed class ProcessCrashTests : IDisposable
                 capabilities: { headless: true }
             """);
         File.WriteAllText(Path.Combine(Config, "prices.yaml"), "models: {}\n");
+        Tokonomy.Runtime.Executors.ConsentsStore.RecordExecutorConsent(Config, "script", null, "crash test executor");
 
         using var ledger = new SqliteLedger(Path.Combine(Config, "ledger.db"));
         ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "4", TaskId = "t", Repo = _repo.Path, BaseSha = _repo.Head, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });

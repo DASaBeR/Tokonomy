@@ -146,6 +146,18 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
             }
 
             var args = IsolateWorkerSettings(definition, ShellAccess.Apply(definition, BuildArgs(definition, vars, model), grant));
+            if (ProxyIdOf(definition) == "claude")
+            {
+                Directory.CreateDirectory(session.LogDirectory);
+                var claude = ClaudeSettings.Build(workdir, session.Restrictions?.Invoke());
+                var claudeSettingsPath = Path.Combine(session.LogDirectory, $"{brief.Label}.claude-settings.json");
+                await File.WriteAllTextAsync(claudeSettingsPath, claude.Json, new UTF8Encoding(false), ct);
+                if (!args.Any(a => a == "--settings" || a.StartsWith("--settings=", StringComparison.Ordinal)))
+                {
+                    args.Add("--settings");
+                    args.Add(claudeSettingsPath);
+                }
+            }
 
             // A raw task (the "direct" baseline) is a multi-line ticket. On Windows `claude` is an npm .cmd shim and cmd.exe
             // cuts an argument at the first line break (and treats < > | in a quoted one as operators), so the ticket goes in

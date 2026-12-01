@@ -42,9 +42,9 @@ only lag behind, and resume records what is missing.
    gates or its escalation; use `run --plan <id> --again`), `PLANNED` never started.
 2. **Takes the run lock.** If another process still holds it, resume stops: a live run is never entered twice. The
    operating system releases the lock when a process dies.
-3. **Re-attaches the branch.** A worktree the crashed run left behind is never reused. Whatever it holds that was not
-   committed is unverified work of the interrupted unit: it is saved as a patch under `runs/<id>/recovery/` (for you to
-   inspect) and the worktree is removed safely. A fresh worktree is created on the run branch at its tip.
+3. **Re-attaches the branch in place.** Checks out `tokonomy/<run-id>` directly in your repository. Any uncommitted
+   non-ignored work left by an interrupted attempt is saved as a patch under `runs/<id>/recovery/` (for you to
+   inspect) and only those unverified changes are reset back to the last verified commit (git-ignored files stay untouched).
 4. **Reconciles the saved state with the evidence.** The branch decides what is complete, not a saved flag:
    - a unit committed on the branch is accepted, even if the crash came before its state was saved;
    - a unit saved as accepted without its commit runs again;
@@ -90,8 +90,4 @@ either merge what is good or start again with `tokonomy run --plan <id> --again`
 
 - The policy and executors used on resume are the current ones in `.tokonomy/`; changing them between the crash and
   the resume changes how the rest of the run behaves (the accepted units are re-checked against the current gates).
-- Calls metered by Tokonomy's proxy are recorded as they happen and stay in the ledger and the budget. Usage a
-  subscription agent (Claude Code, Antigravity, Codex) reports only at the end of an attempt is lost when that attempt is
-  interrupted, so its estimated cost is under-counted. The interrupted attempt is not recorded as an attempt.
-- Resume reads the per-repository worktree location; if `isolation.worktree_root` changed since, the old worktree is
-  not found and is left on disk (`tokonomy doctor` lists leftover worktrees).
+- Calls metered by Tokonomy's proxy are recorded as they happen and stay in the ledger and the budget. Usage a subscription agent (Claude Code, Antigravity, Codex) reports only at the end of an attempt is lost when that attempt is interrupted, so its estimated cost is under-counted. The interrupted attempt is not recorded as an attempt.

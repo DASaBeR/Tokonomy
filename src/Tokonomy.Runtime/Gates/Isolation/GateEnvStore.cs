@@ -30,9 +30,9 @@ public sealed class GateEnvStore(string root)
 
     public string Root { get; } = Path.GetFullPath(root);
 
-    /// <summary>The default root, next to the worktree root.</summary>
+    /// <summary>The default root under local app data.</summary>
     public static string? DefaultRoot() =>
-        WorktreeRoot.Default() is { } worktrees ? Path.Combine(Path.GetDirectoryName(worktrees)!, "gate-envs") : null;
+        HostPathGuard.DefaultAppDataDir() is { } appData ? Path.Combine(appData, "gate-envs") : null;
 
     public GateEnvRecord Create(string runId, string label, string provider)
     {

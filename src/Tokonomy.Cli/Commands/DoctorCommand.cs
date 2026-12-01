@@ -5,6 +5,7 @@ using Tokonomy.Cli.Infrastructure;
 using Tokonomy.Core.Config;
 using Tokonomy.Llm.Providers;
 using Tokonomy.Runtime.Config;
+using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Gates.Isolation;
 using Tokonomy.Runtime.Git;
 using Tokonomy.Runtime.Ledger;
@@ -14,10 +15,6 @@ namespace Tokonomy.Cli.Commands;
 
 public sealed class DoctorSettings : CommonSettings
 {
-    [CommandOption("--remove-leftover-worktrees")]
-    [System.ComponentModel.Description("Safely remove tokonomy worktrees left by interrupted runs (links inside are removed as links first; worktrees of running runs are skipped).")]
-    public bool RemoveLeftoverWorktrees { get; init; }
-
     [CommandOption("--remove-leftover-gate-environments")]
     [System.ComponentModel.Description("Stop Windows Sandbox environments left by crashed runs and delete their folders (including ones kept by cleanup_policy: keep-on-failure). Sandboxes Tokonomy did not start are never touched.")]
     public bool RemoveLeftoverGateEnvironments { get; init; }
@@ -65,7 +62,7 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
         }
 
         checks.Add(new("config", TokonomyConfig.DirectoryName, Level.Ok, config.ConfigDirectory));
-        checks.AddRange(await ConfigChecksAsync(config, settings.RemoveLeftoverWorktrees, settings.RemoveLeftoverGateEnvironments, cancellationToken));
+        checks.AddRange(await ConfigChecksAsync(config, settings.RemoveLeftoverGateEnvironments, cancellationToken));
         return Render(checks, settings.Json);
     }
 
@@ -74,12 +71,12 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
     /// </summary>
     internal async Task<(IReadOnlyList<string> Failures, IReadOnlyList<string> Warnings)> PreflightAsync(TokonomyConfig config, CancellationToken cancellationToken)
     {
-        var checks = await ConfigChecksAsync(config, false, false, cancellationToken);
+        var checks = await ConfigChecksAsync(config, false, cancellationToken);
         static string Line(Check c) => $"{c.Area}: {c.Name} - {c.Detail}";
         return (checks.Where(c => c.Level == Level.Fail).Select(Line).ToList(), checks.Where(c => c.Level == Level.Warn).Select(Line).ToList());
     }
 
-    private async Task<List<Check>> ConfigChecksAsync(TokonomyConfig config, bool removeWorktrees, bool removeGateEnvs, CancellationToken cancellationToken)
+    private async Task<List<Check>> ConfigChecksAsync(TokonomyConfig config, bool removeGateEnvs, CancellationToken cancellationToken)
     {
         var checks = new List<Check>();
         var repo = config.RepoRoot;
@@ -181,7 +178,7 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
             checks.Add(new("gates", gate.DisplayName, found is null ? Level.Fail : Level.Ok, found ?? $"'{gate.Cmd[0]}' not on PATH"));
         }
 
-        checks.AddRange(await WorktreeChecks(policy, repo, config.LedgerPath, removeWorktrees, cancellationToken));
+        checks.AddRange(LiveWorkspaceChecks(config, execName, exec));
         checks.AddRange(await GateExecutionChecks(policy, repo, removeGateEnvs, cancellationToken));
 
         // Ledger.
@@ -268,7 +265,7 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
         IGateExecutionProvider provider;
         try
         {
-            provider = GateExecutionFactory.Create(gx, runner, repo, commands, policy.KeyVariables, policy.Isolation.WorktreeRoot);
+            provider = GateExecutionFactory.Create(gx, runner, repo, commands, policy.KeyVariables);
         }
         catch (GateIsolationUnavailableException ex)
         {
@@ -316,70 +313,27 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
         return checks;
     }
 
-    /// <summary>The effective worktree root, whether it is safe, and worktrees left behind by earlier runs.</summary>
-    private async Task<List<Check>> WorktreeChecks(Policy policy, string repo, string ledgerPath, bool remove, CancellationToken ct)
+    private static List<Check> LiveWorkspaceChecks(TokonomyConfig config, string execName, ExecutorDefinition exec)
     {
         var checks = new List<Check>();
-        var root = WorktreeRoot.Effective(policy.Isolation.WorktreeRoot, repo);
-        var source = string.IsNullOrWhiteSpace(policy.Isolation.WorktreeRoot) ? "default" : "isolation.worktree_root";
-        var problems = WorktreeRoot.Validate(root, repo);
-        checks.Add(new("isolation", "worktree root", problems.Count == 0 ? Level.Ok : Level.Fail,
-            problems.Count == 0 ? $"{root} ({source})" : $"{root} ({source}) is unsafe: {string.Join("; ", problems)}"));
-
-        // Worktrees from runs that were interrupted (or from versions that used the temp directory) stay registered.
-        // They are reported, never moved or deleted automatically.
-        string list;
-        try
+        var policy = config.Policy;
+        if (policy.Isolation.WorkerReadAllow.Count > 0)
         {
-            list = await new GitCli(runner).RunAsync(repo, ["worktree", "list", "--porcelain"], ct);
-        }
-        catch (GitException)
-        {
-            return checks;
+            checks.Add(new("isolation", "worker_read_allow", Level.Warn,
+                $"worker_read_allow opens {policy.Isolation.WorkerReadAllow.Count} ignored path/glob(s) for reading in the live workspace: {string.Join(", ", policy.Isolation.WorkerReadAllow.Take(5))}"));
         }
 
-        var stale = new List<(string Path, bool InTemp)>();
-        string? path = null;
-        foreach (var line in list.Split('\n', StringSplitOptions.TrimEntries))
+        var report = ExecutorVerificationStore.Evaluate(execName, exec, detectedVersion: null);
+        if (report.IsVerifiedForLiveWorkspace)
         {
-            if (line.StartsWith("worktree ", StringComparison.Ordinal))
-            {
-                path = Path.GetFullPath(line["worktree ".Length..]);
-            }
-            else if (path is not null && line.StartsWith("branch refs/heads/tokonomy/", StringComparison.Ordinal))
-            {
-                stale.Add((path, WorktreeRoot.TempDirectories().Any(t => WorktreeRoot.Overlaps(path, t))));
-            }
+            checks.Add(new("isolation", $"executor verify ({execName})", Level.Ok, report.Reason));
         }
-
-        if (stale.Count == 0)
+        else
         {
-            return checks;
-        }
-
-        var inTemp = stale.Count(x => x.InTemp);
-        if (!remove)
-        {
-            checks.Add(new("isolation", "leftover worktrees", inTemp > 0 ? Level.Warn : Level.Ok,
-                $"{stale.Count} tokonomy worktree(s) still registered ({inTemp} in temp), e.g. {stale[0].Path}. " +
-                "Remove the ones from finished runs with `tokonomy doctor --remove-leftover-worktrees` (do not use plain " +
-                "`git worktree remove --force`: on Windows it follows junctions and deletes what they point to)."));
-            return checks;
-        }
-
-        using var ledger = new SqliteLedger(ledgerPath);
-        var git = new GitCli(runner);
-        foreach (var (worktree, _) in stale)
-        {
-            var runId = Path.GetFileName(worktree.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (ledger.GetRun(runId) is { Status: Core.Model.RunStatus.Running })
-            {
-                checks.Add(new("isolation", worktree, Level.Warn, "run is still marked running; skipped"));
-                continue;
-            }
-
-            var problem = await RunWorkspace.RemoveLeftoverAsync(git, repo, worktree, ct);
-            checks.Add(new("isolation", worktree, problem is null ? Level.Ok : Level.Warn, problem ?? "removed"));
+            var consented = ConsentsStore.HasExecutorConsent(config.ConfigDirectory, execName, report.DetectedVersion);
+            var missing = $"can_deny_read={report.CanDenyRead}, can_deny_write={report.CanDenyWrite}";
+            checks.Add(new("isolation", $"executor verify ({execName})", Level.Warn,
+                $"{report.Reason} ({missing}){(consented ? " [per-repo consent recorded]" : "")}"));
         }
 
         return checks;

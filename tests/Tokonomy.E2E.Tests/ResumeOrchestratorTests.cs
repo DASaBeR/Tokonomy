@@ -20,11 +20,13 @@ namespace Tokonomy.E2E.Tests;
 public sealed class ResumeOrchestratorTests : IDisposable
 {
     private readonly TestRepo _repo = new(("app.txt", "feature v1\n"), ("README.md", "# demo\n"));
+    private readonly string _baseSha;
     private readonly string _config;
     private readonly SqliteLedger _ledger;
 
     public ResumeOrchestratorTests()
     {
+        _baseSha = _repo.Head;
         _config = Path.Combine(_repo.Path, ".tokonomy");
         _ledger = new SqliteLedger(Path.Combine(_config, "ledger.db"));
         _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "5", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
@@ -54,13 +56,12 @@ public sealed class ResumeOrchestratorTests : IDisposable
         throw new Crash("the machine went down");
     };
 
-    private static Policy PolicyWithGate(bool keepWorktree = false) => new()
+    private static Policy PolicyWithGate() => new()
     {
         Models = { Architect = "strong", Worker = "cheap" },
         GateExecution = new GateExecutionConfig { Provider = GateExecutionConfig.HostUnsafeProvider },
         Gates = [new GateConfig { Name = "has-feature", Cmd = Shell.FileContains("app.txt", "feature") }],
         Review = { Mode = ReviewConfig.Off },
-        Isolation = { KeepWorktree = keepWorktree },
     };
 
     private static Contract Plan() => new()
@@ -86,7 +87,7 @@ public sealed class ResumeOrchestratorTests : IDisposable
             RunId = "run-1",
             Contract = plan ?? Plan(),
             RepoRoot = _repo.Path,
-            BaseSha = _repo.Head,
+            BaseSha = _baseSha,
             Policy = policy,
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
@@ -137,7 +138,7 @@ public sealed class ResumeOrchestratorTests : IDisposable
     public async Task An_interrupted_unit_restarts_from_its_last_commit_and_its_unverified_work_is_saved_not_reused()
     {
         var first = new FakeExecutor(CrashNow(("app.txt", "half-done work\n")));
-        await Run(PolicyWithGate(keepWorktree: true), first, null, Strategy.Supervised); // the worktree stays, like after a hard kill
+        await Run(PolicyWithGate(), first, null, Strategy.Supervised); // the run branch stays in-place, like after a hard kill
 
         var second = new FakeExecutor(
             (_, dir) =>

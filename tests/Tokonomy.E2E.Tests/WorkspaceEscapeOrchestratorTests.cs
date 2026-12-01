@@ -117,22 +117,53 @@ public sealed class WorkspaceEscapeOrchestratorTests : IDisposable
     [Fact]
     public async Task A_rewritten_git_pointer_fails_the_unit_and_never_reaches_the_other_repository()
     {
-        using var other = new TestRepo(("other.txt", "other\n"));
-        var otherHead = other.Head;
-        var executor = new FakeExecutor((_, dir) =>
+        var wtTemp = Path.Combine(Path.GetTempPath(), "tokonomy-e2e-wt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(wtTemp);
+        try
         {
-            var gitFile = Path.Combine(dir, ".git");
-            File.SetAttributes(gitFile, FileAttributes.Normal);
-            File.WriteAllText(gitFile, $"gitdir: {Path.Combine(other.Path, ".git")}\n");
-            File.WriteAllText(Path.Combine(dir, "app.txt"), "feature v2\n");
-        });
+            var subWt = Path.Combine(wtTemp, "sub-wt");
+            _repo.Git("worktree", "add", "--detach", subWt, _repo.Head);
+            var wtConfig = Path.Combine(subWt, ".tokonomy");
+            using var wtLedger = new SqliteLedger(Path.Combine(wtConfig, "ledger.db"));
 
-        var outcome = await Run(executor, PolicyWith());
+            using var other = new TestRepo(("other.txt", "other\n"));
+            var otherHead = other.Head;
+            var executor = new FakeExecutor((_, dir) =>
+            {
+                var gitFile = Path.Combine(dir, ".git");
+                File.SetAttributes(gitFile, FileAttributes.Normal);
+                File.WriteAllText(gitFile, $"gitdir: {Path.Combine(other.Path, ".git")}\n");
+                File.WriteAllText(Path.Combine(dir, "app.txt"), "feature v2\n");
+            });
 
-        Assert.Equal(RunStatus.Fail, outcome.Status);
-        Assert.Contains(".git was rewritten", outcome.Units[0].Reason, StringComparison.Ordinal);
-        Assert.Equal(otherHead, other.Head);
-        Assert.Equal("other\n", File.ReadAllText(Path.Combine(other.Path, "other.txt")));
+            wtLedger.StartRun(new RunRecord { Id = "run-wt", Strategy = Strategy.Supervised.Id, TaskId = "t", Repo = subWt, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+            var orchestrator = new RunOrchestrator(new ProcessRunner(), wtLedger, new Supervisor(), s =>
+            {
+                executor.Session = s;
+                return executor;
+            });
+            var outcome = await orchestrator.RunAsync(new RunRequest
+            {
+                RunId = "run-wt",
+                Contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "s" }] },
+                RepoRoot = subWt,
+                BaseSha = _repo.Head,
+                Policy = PolicyWith(),
+                ExecutorName = "fake",
+                Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true } },
+                Artifacts = new RunArtifacts(wtConfig, "run-wt"),
+                WorkerModel = "cheap",
+            }, null, default);
+
+            Assert.Equal(RunStatus.Fail, outcome.Status);
+            Assert.Contains(".git was rewritten", outcome.Units[0].Reason, StringComparison.Ordinal);
+            Assert.Equal(otherHead, other.Head);
+            Assert.Equal("other\n", File.ReadAllText(Path.Combine(other.Path, "other.txt")));
+        }
+        finally
+        {
+            try { Directory.Delete(wtTemp, recursive: true); } catch (IOException) { }
+        }
     }
 
     [Fact]

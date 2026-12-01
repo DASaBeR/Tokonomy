@@ -15,8 +15,7 @@ public class RunWorkspaceTests
     public async Task Diff_commit_and_reset_lifecycle()
     {
         using var repo = new TestRepo(("app.py", "print('a')\n"));
-        using var tmp = new TempDir();
-        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "r1", repo.Head, default, Path.Combine(tmp.Path, "wt"));
+        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "r1", repo.Head, default);
         try
         {
             var start = await ws.HeadAsync(default);
@@ -43,18 +42,15 @@ public class RunWorkspaceTests
         }
         finally
         {
-            await ws.RemoveAsync(default);
+            await ws.SwitchToOriginalBranchAsync(default);
         }
-
-        Assert.False(Directory.Exists(Path.Combine(tmp.Path, "wt")));
     }
 
     [Fact]
     public async Task Detects_added_npm_dependency()
     {
         using var repo = new TestRepo(("package.json", """{ "dependencies": { "a": "1" } }"""));
-        using var tmp = new TempDir();
-        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "r2", repo.Head, default, Path.Combine(tmp.Path, "wt"));
+        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "r2", repo.Head, default);
         try
         {
             File.WriteAllText(Path.Combine(ws.Path, "package.json"), """{ "dependencies": { "a": "2" } }""");
@@ -65,7 +61,7 @@ public class RunWorkspaceTests
         }
         finally
         {
-            await ws.RemoveAsync(default);
+            await ws.SwitchToOriginalBranchAsync(default);
         }
     }
 }

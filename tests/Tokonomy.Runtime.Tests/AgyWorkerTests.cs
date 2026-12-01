@@ -424,7 +424,7 @@ public class AgySettingsTests
         var (_, deny) = Rules(file);
 
         Assert.DoesNotContain(deny, d => d.EndsWith($"({Temp})", StringComparison.Ordinal));
-        Assert.Contains("worktree_root", Assert.Single(file.Notes), StringComparison.Ordinal);
+        Assert.Contains("inside the temp directory", Assert.Single(file.Notes), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -700,6 +700,6 @@ public class ConfigExecutorAgyTests
         var result = await new ConfigExecutor("antigravity", Definition(), Session(Path.Combine(tmp.Path, "logs")), new ScriptedRunner(0, AgyFixtures.CleanEdit(tmp.Path)))
             .RunAsync(TheBrief(), tmp.Path, AgyFixtures.Model, TimeSpan.FromMinutes(1), default);
 
-        Assert.Contains(result.Audit!.Notes, n => n.Contains("worktree_root", StringComparison.Ordinal));
+        Assert.Contains(result.Audit!.Notes, n => n.Contains("inside the temp directory", StringComparison.Ordinal));
     }
 }

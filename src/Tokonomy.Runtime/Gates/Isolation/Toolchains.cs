@@ -95,7 +95,7 @@ public static class Toolchains
             return $"toolchain folder '{folder}' does not exist";
         }
 
-        if (WorktreeGuard.IsLink(folder) || WorktreeRoot.RealPath(folder) is { } real && !string.Equals(real, folder, StringComparison.OrdinalIgnoreCase))
+        if (WorktreeGuard.IsLink(folder) || HostPathGuard.RealPath(folder) is { } real && !string.Equals(real, folder, StringComparison.OrdinalIgnoreCase))
         {
             return $"toolchain folder '{folder}' is or goes through a link; map its real location instead";
         }
@@ -112,11 +112,11 @@ public static class Toolchains
             (Environment.GetFolderPath(Environment.SpecialFolder.Windows), "the Windows directory"),
             (Path.GetFullPath(repoRoot), "the repository"),
         };
-        refused.AddRange(WorktreeRoot.TempDirectories().Select(t => (t, "the temp directory")));
+        refused.AddRange(HostPathGuard.TempDirectories().Select(t => (t, "the temp directory")));
         refused.AddRange(alsoRefuse.Select(p => (p, "a Tokonomy working folder")));
         foreach (var (path, why) in refused.Where(r => !string.IsNullOrWhiteSpace(r.Path)))
         {
-            if (WorktreeRoot.Overlaps(folder, Path.GetFullPath(path).TrimEnd('\\', '/')))
+            if (HostPathGuard.Overlaps(folder, Path.GetFullPath(path).TrimEnd('\\', '/')))
             {
                 return $"toolchain folder '{folder}' overlaps {why} ({path}); install the toolchain outside it (for example under C:\\Program Files) and list it in gate_execution.toolchains";
             }
@@ -126,5 +126,5 @@ public static class Toolchains
     }
 
     private static bool IsUnder(string path, string root) =>
-        !string.IsNullOrWhiteSpace(root) && WorktreeRoot.Overlaps(Path.GetFullPath(path).TrimEnd('\\'), Path.GetFullPath(root).TrimEnd('\\'));
+        !string.IsNullOrWhiteSpace(root) && HostPathGuard.Overlaps(Path.GetFullPath(path).TrimEnd('\\'), Path.GetFullPath(root).TrimEnd('\\'));
 }

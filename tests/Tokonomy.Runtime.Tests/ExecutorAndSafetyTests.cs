@@ -78,7 +78,10 @@ public class ConfigExecutorTests
 
         await executor.RunAsync(new Brief { Prompt = "p", Body = "b" }, tmp.Path, null, TimeSpan.FromMinutes(1), default);
 
-        Assert.Equal(["claude", "-p", "p", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config"], runner.Last!.Args);
+        var args = runner.Last!.Args;
+        Assert.Equal(["claude", "-p", "p", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config"], args.Take(8));
+        Assert.Equal("--settings", args[8]);
+        Assert.EndsWith(".claude-settings.json", args[9], StringComparison.Ordinal);
     }
 
     [Fact]

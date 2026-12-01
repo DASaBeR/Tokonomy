@@ -381,7 +381,14 @@ internal static class Ui
         }
 
         string? detail = null;
-        if (decision.Type == Tokonomy.Core.Decisions.DecisionType.ReviewFindings &&
+        if (decision.Type == Tokonomy.Core.Decisions.DecisionType.DirtyWorkspace &&
+            string.Equals(picked.Id, "commit", StringComparison.OrdinalIgnoreCase))
+        {
+            detail = console.Prompt(
+                new TextPrompt<string>("Commit message:")
+                    .DefaultValue($"tokonomy({decision.RunId}): commit uncommitted changes before run"));
+        }
+        else if (decision.Type == Tokonomy.Core.Decisions.DecisionType.ReviewFindings &&
             string.Equals(picked.Id, "pick", StringComparison.OrdinalIgnoreCase) &&
             decision.Metadata is { } meta &&
             meta.TryGetValue("bugs", out var bugsJson))

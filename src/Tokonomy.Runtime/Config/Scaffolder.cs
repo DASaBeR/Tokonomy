@@ -168,8 +168,7 @@ public static class Scaffolder
         sb.AppendLine();
         sb.AppendLine("isolation:");
         sb.AppendLine("  worker_env_allow: []       # extra env var names workers may see (keys are never passed)");
-        sb.AppendLine("  keep_worktree: false");
-        sb.AppendLine("  # worktree_root: \"D:/tokonomy-worktrees\"   # default: %LOCALAPPDATA%/tokonomy/worktrees; must not overlap temp, the repo or home");
+        sb.AppendLine("  worker_read_allow: []      # git-ignored paths the worker may read in the live workspace (off by default)");
         sb.AppendLine();
         sb.AppendLine("# Gates and prepare steps run code the worker wrote. They run in a disposable Windows Sandbox VM:");
         sb.AppendLine("# a copy of the source (no .git, no .tokonomy), no network for gates, host toolchains mapped read-only.");

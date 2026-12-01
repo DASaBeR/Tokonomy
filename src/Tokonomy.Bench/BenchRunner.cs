@@ -339,7 +339,7 @@ public sealed class BenchRunner(
         IGateExecutionProvider provider;
         try
         {
-            provider = GateExecutionFactory.Create(policy.GateExecution, runner, clone, [task.Acceptance.Cmd], policy.KeyVariables, policy.Isolation.WorktreeRoot);
+            provider = GateExecutionFactory.Create(policy.GateExecution, runner, clone, [task.Acceptance.Cmd], policy.KeyVariables);
             var status = await provider.CheckAsync(ct);
             if (!status.Available)
             {

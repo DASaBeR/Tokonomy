@@ -52,6 +52,13 @@ public sealed partial class RunOrchestrator
         RunContext ctx, PendingDecision decision, string? attemptPatch, string? unitId, string? unitStart, CancellationToken ct) =>
         RaiseDecisionAsync(ctx, decision, attemptPatch, unitId, unitStart, ct);
 
+    internal Task<UserEditStep> CheckUserEditsForModeAsync(
+        RunContext ctx, string? unitId, string? unitStart, IReadOnlySet<string>? ignorePaths, CancellationToken ct) =>
+        CheckUserEditsAsync(ctx, unitId, unitStart, ignorePaths, ct);
+
+    internal static Task AcceptCurrentHashesForModeAsync(RunContext ctx, CancellationToken ct) =>
+        ctx.Watch.AcceptCurrentHashesAsync(ct);
+
     internal Task<ModeDecisionStep> HandleHumanDecisionInLoopForModeAsync(
         RunContext ctx, WorkUnit unit, DecisionType type, string contextText,
         UnitDiff diff, string unitStart, HashSet<string> approvedProtectedPaths, CancellationToken ct) =>
@@ -1002,6 +1009,9 @@ public sealed partial class RunOrchestrator
             Branch = ctx.Workspace.Branch,
             BaseSha = request.BaseSha,
             HeadSha = headSha,
+            DirtyWorkspaceChoice = ctx.DirtyWorkspaceChoice,
+            ExecutorVerification = ctx.ExecutorVerificationStatus,
+            ExecutorConsent = ctx.ExecutorConsentDetail,
             GeneratedAt = _clock.UtcNow,
             Costs = new RunReportCostEntry(
                 totalUsd,

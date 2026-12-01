@@ -33,10 +33,6 @@ public sealed class RunSettings : CommonSettings
     [Description("Continue an interrupted run (crash, Ctrl+C, closed terminal) on its own branch: completed units are kept and checked, the interrupted unit restarts from its last verified commit.")]
     public string? Resume { get; init; }
 
-    [CommandOption("--keep-worktree")]
-    [Description("Keep the run worktree on disk for inspection (the run branch is always kept).")]
-    public bool KeepWorktree { get; init; }
-
     [CommandOption("-m|--mode <MODE>")]
     [Description("Execution mode override: solo, review, or supervise.")]
     public string? Mode { get; init; }
@@ -60,6 +56,10 @@ public sealed class RunSettings : CommonSettings
     [CommandOption("--explain-estimate")]
     [Description("Show estimation assumptions and per-unit breakdown before running.")]
     public bool ExplainEstimate { get; init; }
+
+    [CommandOption("--merge")]
+    [Description("Merge the run branch into your original branch when the run passes, without asking.")]
+    public bool Merge { get; init; }
 }
 
 public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Services services) : AsyncCommand<RunSettings>
@@ -169,8 +169,12 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
     }
 
     /// <summary>Executes a saved plan. Returns the exit code and the outcome (null when the run could not start).</summary>
+    internal Task<(int Exit, RunOutcome? Outcome)> RunPlanAsync(
+        Tokonomy.Runtime.Config.TokonomyConfig config, RunSettings settings, bool quietHeader, CancellationToken cancellationToken) =>
+        RunPlanAsync(config, settings, quietHeader, askEndOfRunBranch: true, cancellationToken);
+
     internal async Task<(int Exit, RunOutcome? Outcome)> RunPlanAsync(
-        Tokonomy.Runtime.Config.TokonomyConfig config, RunSettings settings, bool quietHeader, CancellationToken cancellationToken)
+        Tokonomy.Runtime.Config.TokonomyConfig config, RunSettings settings, bool quietHeader, bool askEndOfRunBranch, CancellationToken cancellationToken)
     {
         using var ledger = new SqliteLedger(config.LedgerPath);
         if (settings.Resume is not null && (settings.Plan is not null || settings.Again))
@@ -256,11 +260,6 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         }
 
         var policy = config.Policy;
-        if (settings.KeepWorktree)
-        {
-            policy.Isolation.KeepWorktree = true;
-        }
-
         if (!string.IsNullOrWhiteSpace(settings.OnUnitFailure))
         {
             var val = settings.OnUnitFailure.Trim().ToLowerInvariant();
@@ -424,6 +423,8 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 Prices = Services.LoadPrices(config),
                 UpstreamKey = key,
                 AlreadySpentUsd = record.TotalUsd,
+                EnforceLiveWorkspaceConsents = services.ExecutorFactory is null,
+                DeferStashRestore = true,
                 Resume = resume,
             }, observer, cancellationToken);
         }
@@ -447,10 +448,6 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         {
             Output.Warn(console, Ui.UnpricedNote);
         }
-        if (outcome.WorktreePath is not null)
-        {
-            Ui.Note(console, $"worktree kept at {outcome.WorktreePath}");
-        }
 
         if (outcome.ReportSummaryPath is not null)
         {
@@ -472,13 +469,144 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             }
         }
 
+        if (outcome.Status is RunStatus.Pass or RunStatus.PassWithBlocked)
+        {
+            await HandleEndOfRunBranchAsync(config, ledger, runId, outcome, settings.Merge, askUser: askEndOfRunBranch, cancellationToken);
+        }
+        else if (!string.IsNullOrWhiteSpace(outcome.PreRunStashRef))
+        {
+            await RestorePreRunStashAsync(config.RepoRoot, outcome.PreRunStashRef, cancellationToken);
+        }
+
         if (!quietHeader)
         {
-            console.MarkupLine(outcome.Status == RunStatus.Pass
-                ? $"Merge it with: [bold]git merge {Markup.Escape(outcome.Branch)}[/]   ·   details: tokonomy report {runId}"
-                : $"Details: tokonomy report {runId}");
+            console.MarkupLine($"Details: tokonomy report {runId}");
         }
 
         return ((int)RunExitCodeMapper.FromStatus(outcome.Status), outcome);
+    }
+
+    internal async Task HandleEndOfRunBranchAsync(
+        Tokonomy.Runtime.Config.TokonomyConfig config,
+        SqliteLedger ledger,
+        string runId,
+        RunOutcome outcome,
+        bool mergeFlag,
+        bool askUser,
+        CancellationToken cancellationToken)
+    {
+        var git = new GitCli(runner);
+        var originalBranch = outcome.OriginalBranch;
+        var runBranch = outcome.Branch;
+        string choice = "stay";
+
+        if (mergeFlag)
+        {
+            choice = "merge";
+        }
+        else if (askUser && Ui.IsInteractive(console) && !string.IsNullOrWhiteSpace(originalBranch)
+            && !string.Equals(originalBranch, runBranch, StringComparison.Ordinal))
+        {
+            var blockedNote = outcome.Status == RunStatus.PassWithBlocked
+                ? " Blocked units stay on their side branches and are not included in the run branch."
+                : "";
+            var dec = new PendingDecision(
+                $"dec_{runId}_branch",
+                runId,
+                null,
+                DecisionType.EndOfRunBranch,
+                $"Run finished on branch '{runBranch}' (started from '{originalBranch}').{blockedNote} Choose which branch to end on:",
+                [
+                    new DecisionOption("stay", $"Stay on {runBranch}", "Keep working on the run branch and review/merge later"),
+                    new DecisionOption("switch", $"Switch back to {originalBranch}", $"Check out {originalBranch}; keep {runBranch} and its commits intact"),
+                    new DecisionOption("merge", $"Merge {runBranch} into {originalBranch}", $"Switch to {originalBranch} and merge --no-edit {runBranch}"),
+                ],
+                DefaultOptionId: "stay",
+                SecuritySensitive: false,
+                DateTimeOffset.UtcNow);
+            ledger.RecordPendingDecision(dec);
+            var audit = new DecisionAuditLog(config.ConfigDirectory, config.RepoRoot, runner);
+            audit.RecordCreated(dec);
+            var ans = Ui.AskDecision(console, dec);
+            if (ans is not null)
+            {
+                ledger.RecordDecisionAnswer(ans);
+                audit.RecordAnswered(dec, ans, "end-of-run-branch");
+                choice = ans.OptionId;
+            }
+        }
+
+        if (choice == "merge" && !string.IsNullOrWhiteSpace(originalBranch))
+        {
+            var dirty = await RunWorkspace.DirtyStatusAsync(git, config.RepoRoot, cancellationToken);
+            if (dirty.IsDirty)
+            {
+                Output.Warn(console, $"Cannot merge cleanly because working tree has uncommitted changes ({dirty.Summary}). Staying on {runBranch}.");
+                console.MarkupLine($"Merge manually later: [bold]git checkout {Markup.Escape(originalBranch)} && git merge {Markup.Escape(runBranch)}[/]");
+            }
+            else
+            {
+                await git.RunAsync(config.RepoRoot, ["checkout", "--quiet", originalBranch], cancellationToken);
+                try
+                {
+                    var before = await git.HeadAsync(config.RepoRoot, cancellationToken);
+                    await git.RunAsync(config.RepoRoot, ["merge", "--no-edit", runBranch], cancellationToken);
+                    var after = await git.HeadAsync(config.RepoRoot, cancellationToken);
+                    Ui.Done(console, $"Merged {runBranch} into {originalBranch} ({after[..Math.Min(8, after.Length)]}).");
+                    var changed = (await git.RunAsync(config.RepoRoot, ["diff", "--name-only", before, after], cancellationToken))
+                        .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Where(f => !f.StartsWith("acceptance/", StringComparison.Ordinal))
+                        .ToList();
+                    foreach (var file in changed.Take(12))
+                    {
+                        Ui.Note(console, file);
+                    }
+                }
+                catch (GitException ex)
+                {
+                    await git.RunAsync(config.RepoRoot, ["merge", "--abort"], cancellationToken, allowFailure: true);
+                    await git.RunAsync(config.RepoRoot, ["checkout", "--quiet", runBranch], cancellationToken, allowFailure: true);
+                    Ui.Problem(console, $"Merge conflict merging {runBranch} into {originalBranch}; both branches were kept intact.");
+                    Ui.Note(console, ex.Message);
+                    console.MarkupLine($"Resolve manually: [bold]git checkout {Markup.Escape(originalBranch)} && git merge {Markup.Escape(runBranch)}[/]");
+                }
+            }
+        }
+        else if (choice == "switch" && !string.IsNullOrWhiteSpace(originalBranch))
+        {
+            var dirty = await RunWorkspace.DirtyStatusAsync(git, config.RepoRoot, cancellationToken);
+            if (dirty.IsDirty)
+            {
+                Output.Warn(console, $"Working tree has uncommitted changes ({dirty.Summary}); staying on {runBranch}.");
+            }
+            else
+            {
+                await git.RunAsync(config.RepoRoot, ["checkout", "--quiet", originalBranch], cancellationToken);
+                Ui.Done(console, $"Switched back to {originalBranch}. Run branch {runBranch} is kept.");
+            }
+        }
+        else if (runBranch.Length > 0)
+        {
+            console.MarkupLine($"On branch [bold]{Markup.Escape(runBranch)}[/]. Review with [bold]git diff {Markup.Escape(originalBranch ?? outcome.HeadSha)}..{Markup.Escape(runBranch)}[/] or merge with [bold]git merge {Markup.Escape(runBranch)}[/].");
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.PreRunStashRef))
+        {
+            await RestorePreRunStashAsync(config.RepoRoot, outcome.PreRunStashRef, cancellationToken);
+        }
+    }
+
+    private async Task RestorePreRunStashAsync(string repoRoot, string stashRef, CancellationToken cancellationToken)
+    {
+        var (restored, err) = await RunWorkspace.RestoreStashAsync(new GitCli(runner), repoRoot, stashRef, cancellationToken);
+        if (restored)
+        {
+            Ui.Done(console, "Restored pre-run stashed changes.");
+        }
+        else if (err is not null)
+        {
+            Output.Warn(console, err);
+            Ui.Note(console, "Recover manually with `git stash list` and `git stash apply --index <stash>`.");
+        }
     }
 }

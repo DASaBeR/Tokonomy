@@ -90,8 +90,7 @@ budget:
 
 isolation:
   worker_env_allow: ["MY_TOOL_HOME"]   # extra env var names workers may see; secret-looking names are still dropped
-  keep_worktree: false                 # or `tokonomy run --keep-worktree`
-  worktree_root: "D:/tokonomy-worktrees"   # optional; default %LOCALAPPDATA%\tokonomy\worktrees (see "Worktree location")
+  worker_read_allow: []                # git-ignored paths or globs workers may read in the live workspace (off by default)
 
 gate_execution:                # REQUIRED when there are gates or prepare steps; see "Gate execution"
   provider: windows-sandbox    # windows-sandbox | host-unsafe
@@ -443,28 +442,16 @@ The supervisor never accepts a faulted attempt, even when the diff passes every 
 
 **Isolation.** Verified against agy 1.5.3 with only worktree grants: reads and writes outside the worktree, `..` paths and sibling directories are refused, **except** the system temp directory (denied explicitly by Tokonomy, see above) and anything reachable through a link inside the worktree (denied per link, see above). `--sandbox` is passed as defense in depth, but its effect could not be observed on Windows and is not relied on. See [threat-model.md](threat-model.md) for what remains.
 
-## Worktree location
+## Live workspace
 
-Each run gets a git worktree under `<root>/<hash of repo path>/<run id>`. The root is:
+Runs execute **in place** in your repository on branch `tokonomy/<run-id>` (created from HEAD). Separate worktrees (`isolation.worktree_root` and `isolation.keep_worktree`) were removed in P5:
 
-| Platform | Default root |
-|---|---|
-| Windows | `%LOCALAPPDATA%\tokonomy\worktrees` |
-| Linux | `~/.local/share/tokonomy/worktrees` |
-| macOS | `~/Library/Application Support/tokonomy/worktrees` |
-
-or `isolation.worktree_root` (a relative value resolves against the repository root; environment variables are expanded). The root is validated when the config loads and again before every worktree is created, both as written and with any links in it resolved. It is refused when it:
-
-- is inside, equal to or contains the temp directory (`%TEMP%`, `%TMP%`, `TMPDIR`, `C:\Windows\Temp`, `/tmp`, `/var/tmp`), which some agents let any run read and write;
-- overlaps the repository (inside it, or containing it);
-- is or contains your home directory, or is a drive or filesystem root;
-- overlaps system or credential locations: the Windows and Program Files directories, ProgramData, `%APPDATA%`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config`, `~/.gemini`, `~/.claude`, `~/.antigravity`, `/etc`, `/usr`, ...
-
-`tokonomy doctor` prints the effective root and whether it is safe.
-
-**Cleanup.** At the end of a run Tokonomy removes every link inside the worktree (the link itself, never its target) before deleting the worktree, because `git worktree remove --force` follows junctions on Windows and deletes what they point to (verified with git for Windows). If a link cannot be removed the worktree is left on disk and the run reports it. The per-repository folder is removed when its last worktree is gone.
-
-**Moving worktrees out of temp (upgrading).** Earlier versions created worktrees in `%TEMP%\tokonomy\...`. Nothing is moved automatically: run branches (`tokonomy/<run id>`) stay in your repository either way, and new runs simply use the new root. Worktrees left behind by interrupted runs show up in `tokonomy doctor` as *leftover worktrees*; remove the ones whose runs are finished with `tokonomy doctor --remove-leftover-worktrees`, which skips runs the ledger still marks as running and uses the same link-safe removal. Do **not** remove them with plain `git worktree remove --force`. If you had set `isolation.worktree_root` to something inside temp or inside the repository, `tokonomy` now refuses to start until you change it.
+- **Pre-run dirty check:** If the working tree has uncommitted changes, Tokonomy raises a `DirtyWorkspace` decision to commit, stash (`--include-untracked`, restored at run end), or abort (`decisions.on_dirty_workspace: abort` in non-interactive runs).
+- **Attempt resets:** Failed attempts restore tracked files and delete only untracked non-ignored files created after the attempt started, leaving git-ignored files and pre-existing user files untouched.
+- **Secret protection:** Git-ignored entries, built-in secret patterns (`.env*`, `*.pem`, `*.pfx`, `*.key`, `secrets.json`, `.npmrc`, `.pypirc`, ignored `appsettings.*.json`), and remaining pre-existing untracked files are read- and write-denied for workers unless listed in `isolation.worker_read_allow` (`tokonomy doctor` warns when `worker_read_allow` is non-empty or an executor is unverified).
+- **Per-repo executor consent:** Unverified executors require explicit one-time per-repo `ExecutorConsent` (`.tokonomy/consents.yaml`). Run `TOKONOMY_LIVE_EXECUTOR_DENY=1` live canary tests to verify an executor version into `~/.tokonomy/executor-verification.json`.
+- **User edits during a run:** Unexpected external edits pause the run via `UserEditDuringRun` (`keep`, `discard`, `stop`).
+- **End-of-run branch:** Interactive runs ask whether to stay on `tokonomy/<run-id>` (default), switch back, or merge (`--merge` merges automatically with conflict abort protection).
 
 **Final review.** With `escalation.final_review: true`, one architect call reads the task, the rules, how each unit went and the combined diff after every unit has passed, and answers `APPROVE` or `CONCERNS`. It is **advisory**: it is recorded, shown by `run` and written to the transcript, but never changes the run status, because gates outrank opinions. A failed or unreadable review is recorded as unavailable.
 

@@ -51,6 +51,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
             }
 
             artifacts.Append("acceptance", new { unit = unit.Id, files = acceptanceFiles.Paths });
+            await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
         }
 
         var unitStart = await workspace.HeadAsync(ct);
@@ -74,12 +75,12 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
         var shellStep = await orchestrator.EnsureShellApprovalsForModeAsync(ctx, unit, unitStart, ct);
         if (shellStep.Paused)
         {
-            return Done(UnitOutcome.AwaitingDecision, shellStep.Reason!);
+            return await DoneAsync(UnitOutcome.AwaitingDecision, shellStep.Reason!);
         }
 
         if (shellStep.Stopped)
         {
-            return Done(UnitOutcome.Failed, shellStep.Reason!);
+            return await DoneAsync(UnitOutcome.Failed, shellStep.Reason!);
         }
 
         orchestrator.SetCurrentShellGrant(shellStep.Grant);
@@ -90,7 +91,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
             switch (resumedDecision.Kind)
             {
                 case ResumeOutcomeKind.Done:
-                    return Done(resumedDecision.Status!, resumedDecision.Reason, resumedDecision.BlockedRef);
+                    return await DoneAsync(resumedDecision.Status!, resumedDecision.Reason, resumedDecision.BlockedRef);
                 case ResumeOutcomeKind.Continue:
                     feedback = resumedDecision.Feedback;
                     allowDeps |= resumedDecision.AllowDeps;
@@ -101,6 +102,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                         counters.SharedFailures = 0;
                     }
 
+                    await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
                     break;
             }
         }
@@ -121,6 +123,23 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 }
 
                 state.Attempts++;
+
+                var userEdit = await orchestrator.CheckUserEditsForModeAsync(ctx, unit.Id, unitStart, null, ct);
+                if (userEdit.Outcome == RunOrchestrator.UserEditOutcome.Paused)
+                {
+                    return await DoneAsync(UnitOutcome.AwaitingDecision, userEdit.Note!);
+                }
+
+                if (userEdit.Outcome == RunOrchestrator.UserEditOutcome.Stopped)
+                {
+                    return await DoneAsync(UnitOutcome.Failed, userEdit.Note!);
+                }
+
+                if (userEdit.Outcome == RunOrchestrator.UserEditOutcome.Kept && userEdit.KeptFiles is { Count: > 0 })
+                {
+                    var keptNote = $"User edited and kept: {string.Join(", ", userEdit.KeptFiles)}. Include and preserve those changes.";
+                    feedback = string.IsNullOrWhiteSpace(feedback) ? keptNote : feedback + "\n" + keptNote;
+                }
 
                 var usesStrongWorker = isBugFixUnit || mode.WorkerIsStrong;
                 var workerExecutor = usesStrongWorker ? ctx.StrongExecutor : ctx.Executor;
@@ -241,12 +260,13 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                     switch (loopStep.Action)
                     {
                         case RunOrchestrator.ModeDecisionAction.Paused:
-                            return Done(UnitOutcome.AwaitingDecision, loopStep.Note);
+                            return await DoneAsync(UnitOutcome.AwaitingDecision, loopStep.Note);
                         case RunOrchestrator.ModeDecisionAction.Retry:
                             feedback = loopStep.Feedback;
+                            await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
                             continue;
                         case RunOrchestrator.ModeDecisionAction.Stop:
-                            return Done(UnitOutcome.Failed, loopStep.Note);
+                            return await DoneAsync(UnitOutcome.Failed, loopStep.Note);
                         case RunOrchestrator.ModeDecisionAction.Approved:
                             if (rawDecision.Trigger == TakeoverTrigger.NewDependency)
                             {
@@ -262,7 +282,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 if (rawDecision.Kind == DecisionKind.Fail)
                 {
                     await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                    return Done(UnitOutcome.Failed, rawDecision.Reason);
+                    return await DoneAsync(UnitOutcome.Failed, rawDecision.Reason);
                 }
 
                 // Supervise keeps oversized diff decomposition (D-P3.2).
@@ -271,6 +291,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 {
                     if (await orchestrator.DecomposeForModeAsync(ctx, unit, rawDecision, diff, gateResults, unitStart, ct) is { } splitNote)
                     {
+                        await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, CancellationToken.None);
                         orchestrator.UpsertUnitForMode(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
                         return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, splitNote);
                     }
@@ -288,6 +309,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                     }
 
                     feedback = track.Notes.LastOrDefault() ?? BriefWriter.Feedback(rawDecision.Reason, gateResults);
+                    await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
                     continue;
                 }
 
@@ -300,13 +322,13 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                         await orchestrator.RunCommentsReviewAsync(ctx, unit, diff, ct);
                     }
 
-                    return Done(UnitOutcome.Accepted, rawDecision.Reason);
+                    return await DoneAsync(UnitOutcome.Accepted, rawDecision.Reason);
                 }
 
                 if (mode.Kind == ExecutionMode.Solo)
                 {
                     await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
-                    return Done(UnitOutcome.Accepted, rawDecision.Reason);
+                    return await DoneAsync(UnitOutcome.Accepted, rawDecision.Reason);
                 }
 
                 // ---- Supervise: Review + Extra Tests before commit ----
@@ -316,31 +338,33 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                     switch (verdict.Action)
                     {
                         case RunOrchestrator.SuperviseReviewAction.Split:
+                            await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, CancellationToken.None);
                             return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, verdict.Note);
                         case RunOrchestrator.SuperviseReviewAction.PauseDecision:
                             var human = await orchestrator.HandleHumanDecisionInLoopForModeAsync(
                                 ctx, unit, DecisionType.HumanReview, verdict.Note, diff, unitStart, approvedProtectedPaths, ct);
                             if (human.Action == RunOrchestrator.ModeDecisionAction.Paused)
                             {
-                                return Done(UnitOutcome.AwaitingDecision, human.Note);
+                                return await DoneAsync(UnitOutcome.AwaitingDecision, human.Note);
                             }
 
                             if (human.Action == RunOrchestrator.ModeDecisionAction.Retry)
                             {
                                 feedback = human.Feedback;
+                                await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
                                 continue;
                             }
 
                             if (human.Action == RunOrchestrator.ModeDecisionAction.Stop)
                             {
-                                return Done(UnitOutcome.Failed, human.Note);
+                                return await DoneAsync(UnitOutcome.Failed, human.Note);
                             }
 
                             break;
                         case RunOrchestrator.SuperviseReviewAction.Blocked:
                         case RunOrchestrator.SuperviseReviewAction.UnavailableFail:
                             await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                            return Done(UnitOutcome.Failed, verdict.Note);
+                            return await DoneAsync(UnitOutcome.Failed, verdict.Note);
                         case RunOrchestrator.SuperviseReviewAction.RequestChanges:
                             var outcome = await HandleModeFailureAsync(
                                 ctx, mode, unit, state, track, unitStart, diff, gateResults, verdict.Feedback ?? verdict.Note, isBugFixUnit: false,
@@ -351,6 +375,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                             }
 
                             feedback = verdict.Feedback ?? verdict.Note;
+                            await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
                             continue;
                     }
                 }
@@ -372,12 +397,13 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                         }
 
                         feedback = testFeedback;
+                        await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, ct);
                         continue;
                     }
                 }
 
                 await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
-                return Done(UnitOutcome.Accepted, rawDecision.Reason);
+                return await DoneAsync(UnitOutcome.Accepted, rawDecision.Reason);
             }
         }
         finally
@@ -385,26 +411,8 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
             orchestrator.SetCurrentShellGrant(ShellGrant.None);
         }
 
-        UnitOutcome Done(string status, string reason, BlockedUnitRef? blockedRef = null)
-        {
-            var ledgerStatus = status switch
-            {
-                UnitOutcome.Blocked => "blocked",
-                _ => status,
-            };
-            orchestrator.UpsertUnitForMode(request.RunId, unit.Id, unit.Title, ledgerStatus, state.Attempts, state.Takeovers);
-            ctx.UnitReportPaths.TryGetValue(unit.Id, out var reportPaths);
-            return new UnitOutcome(unit.Id, status, state.Attempts, reason)
-            {
-                Interventions = track.Interventions,
-                Review = track.Review,
-                BlockedBranch = blockedRef?.Branch,
-                BlockedSha = blockedRef?.Sha,
-                ReviewReport = reportPaths.ReviewReport,
-                FailureReport = reportPaths.FailureReport,
-                ExtraTestsReport = reportPaths.ExtraTestsReport,
-            };
-        }
+        Task<UnitOutcome> DoneAsync(string status, string reason, BlockedUnitRef? blockedRef = null) =>
+            BuildOutcomeAsync(ctx, unit, status, state, track, reason, blockedRef);
     }
 
     private sealed class ModeLoopCounters
@@ -446,7 +454,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
             var failedBranch = SideBranchName(ctx.Request.RunId, unit.Id, "failed");
             var (blockedRef, _) = await orchestrator.PreserveBlockedUnitAsync(
                 ctx, unit, state.Attempts, failureReason, gateResults, diff, unitStart, failedBranch, useStrongModel: true, ct);
-            return BuildOutcome(ctx, unit, UnitOutcome.Failed, state, track, $"fix failed: {failureReason}", blockedRef);
+            return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Failed, state, track, $"fix failed: {failureReason}", blockedRef);
         }
 
         if (mode.Kind == ExecutionMode.Supervise)
@@ -480,7 +488,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                         }
                     }
 
-                    return BuildOutcome(ctx, unit, UnitOutcome.Accepted, state, track, $"architect takeover: {result.Note}", null);
+                    return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Accepted, state, track, $"architect takeover: {result.Note}", null);
                 }
 
                 // Takeover failed -> pause menu (D-2.4 / D-3). Keep diff on disk for failure report or strong retry, reset when stopped/skipped.
@@ -548,7 +556,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
         var answer = await orchestrator.RaiseDecisionForModeAsync(ctx, decision, diff.Patch, unit.Id, unitStart, ct);
         if (answer is null)
         {
-            return BuildOutcome(ctx, unit, UnitOutcome.AwaitingDecision, state, track, $"needs a decision ({decision.Id}): {contextText}", null);
+            return await BuildOutcomeAsync(ctx, unit, UnitOutcome.AwaitingDecision, state, track, $"needs a decision ({decision.Id}): {contextText}", null);
         }
 
         return await ApplyUnitFailureAnswerAsync(
@@ -584,7 +592,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 if (!orchestrator.HasArchitectProvider && !CanStrongExecutorRun(ctx))
                 {
                     await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                    return BuildOutcome(ctx, unit, UnitOutcome.Failed, state, track, "escalation selected but no strong model provider/executor is available", null);
+                    return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Failed, state, track, "escalation selected but no strong model provider/executor is available", null);
                 }
 
                 var est = RunOrchestrator.EstimateStrongCost(ctx.Request);
@@ -592,7 +600,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 if (answer.Source.Kind == DecisionSourceKind.Policy && est is { } cost && cost > policy.Decisions.MaxEscalationUsd)
                 {
                     await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                    return BuildOutcome(ctx, unit, UnitOutcome.Failed, state, track,
+                    return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Failed, state, track,
                         $"escalation skipped: estimated cost ${cost:0.00} exceeds decisions.max_escalation_usd ${policy.Decisions.MaxEscalationUsd:0.00}", null);
                 }
 
@@ -605,7 +613,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                         await orchestrator.RunCommentsReviewAsync(ctx, unit, afterDiff, ct);
                     }
 
-                    return BuildOutcome(ctx, unit, UnitOutcome.Accepted, state, track, $"escalated to strong model: {result.Note}", null);
+                    return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Accepted, state, track, $"escalated to strong model: {result.Note}", null);
                 }
 
                 // Escalation failed -> either skip per policy if non-interactive skip, or fail/ask without repeating escalate forever.
@@ -614,11 +622,11 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                     var branch = SideBranchName(ctx.Request.RunId, unit.Id, "blocked");
                     var (blocked, _) = await orchestrator.PreserveBlockedUnitAsync(
                         ctx, unit, state.Attempts, $"{failureReason}; escalation failed: {result.Note}", gateResults, diff, unitStart, branch, mode.WorkerIsStrong, ct);
-                    return BuildOutcome(ctx, unit, UnitOutcome.Blocked, state, track, $"blocked after failed escalation: {result.Note}", blocked);
+                    return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Blocked, state, track, $"blocked after failed escalation: {result.Note}", blocked);
                 }
 
                 await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                return BuildOutcome(ctx, unit, UnitOutcome.Failed, state, track, $"{failureReason}; strong escalation failed: {result.Note}", null);
+                return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Failed, state, track, $"{failureReason}; strong escalation failed: {result.Note}", null);
             }
 
             case "skip":
@@ -626,12 +634,12 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 var blockedBranch = SideBranchName(ctx.Request.RunId, unit.Id, "blocked");
                 var (blockedRef, _) = await orchestrator.PreserveBlockedUnitAsync(
                     ctx, unit, state.Attempts, failureReason, gateResults, diff, unitStart, blockedBranch, mode.WorkerIsStrong, ct);
-                return BuildOutcome(ctx, unit, UnitOutcome.Blocked, state, track, $"blocked (skipped): {failureReason}", blockedRef);
+                return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Blocked, state, track, $"blocked (skipped): {failureReason}", blockedRef);
             }
 
             default:
                 await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                return BuildOutcome(ctx, unit, UnitOutcome.Failed, state, track, $"stopped by decision ({answer.DecisionId}): {failureReason}", null);
+                return await BuildOutcomeAsync(ctx, unit, UnitOutcome.Failed, state, track, $"stopped by decision ({answer.DecisionId}): {failureReason}", null);
         }
     }
 
@@ -731,9 +739,14 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
         return list;
     }
 
-    private UnitOutcome BuildOutcome(
+    private async Task<UnitOutcome> BuildOutcomeAsync(
         RunOrchestrator.RunContext ctx, WorkUnit unit, string status, UnitState state, RunOrchestrator.UnitTrack track, string reason, BlockedUnitRef? blockedRef)
     {
+        if (status != UnitOutcome.AwaitingDecision)
+        {
+            await RunOrchestrator.AcceptCurrentHashesForModeAsync(ctx, CancellationToken.None);
+        }
+
         var ledgerStatus = status == UnitOutcome.Blocked ? "blocked" : status;
         orchestrator.UpsertUnitForMode(ctx.Request.RunId, unit.Id, unit.Title, ledgerStatus, state.Attempts, state.Takeovers);
         ctx.UnitReportPaths.TryGetValue(unit.Id, out var paths);

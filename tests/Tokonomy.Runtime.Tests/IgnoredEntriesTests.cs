@@ -12,8 +12,7 @@ public class IgnoredEntriesTests
     public async Task A_folder_holding_only_ignored_leftovers_is_not_denied_as_a_whole()
     {
         using var repo = new TestRepo((".gitignore", "node_modules/\n.next/\nbuild/\n"), ("README.md", "x\n"));
-        using var tmp = new TempDir();
-        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "ign1", repo.Head, default, Path.Combine(tmp.Path, "wt"));
+        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "ign1", repo.Head, default);
         try
         {
             // What an earlier attempt left behind (create-next-app + npm install), after the unit was reset.
@@ -33,7 +32,7 @@ public class IgnoredEntriesTests
         }
         finally
         {
-            await ws.RemoveAsync(default);
+            await ws.SwitchToOriginalBranchAsync(default);
         }
     }
 
@@ -41,8 +40,7 @@ public class IgnoredEntriesTests
     public async Task A_folder_with_ordinary_content_is_listed_by_its_ignored_parts_only()
     {
         using var repo = new TestRepo((".gitignore", "*.log\n"), ("app/main.py", "x\n"));
-        using var tmp = new TempDir();
-        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "ign2", repo.Head, default, Path.Combine(tmp.Path, "wt"));
+        var ws = await RunWorkspace.CreateAsync(_git, repo.Path, "ign2", repo.Head, default);
         try
         {
             File.WriteAllText(Path.Combine(ws.Path, "app", "debug.log"), "1");
@@ -52,7 +50,7 @@ public class IgnoredEntriesTests
         }
         finally
         {
-            await ws.RemoveAsync(default);
+            await ws.SwitchToOriginalBranchAsync(default);
         }
     }
 }

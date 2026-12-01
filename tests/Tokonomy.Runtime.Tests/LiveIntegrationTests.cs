@@ -346,7 +346,7 @@ public sealed class LiveWorkflowTests(ITestOutputHelper output) : IDisposable
             Attempts.Add((unit.Id, attempt, run, decision));
     }
 
-    private static Policy LivePolicy(string worktrees) => new()
+    private static Policy LivePolicy() => new()
     {
         Models = { Architect = Live.ArchitectModel, Worker = Live.WorkerModel },
         ArchitectProvider = { Kind = ArchitectProviderConfig.ClaudeCliKind },
@@ -354,7 +354,6 @@ public sealed class LiveWorkflowTests(ITestOutputHelper output) : IDisposable
         Gates = [new GateConfig { Name = "unittest", Cmd = ["python", "-m", "unittest"], TimeoutSeconds = 120 }],
         Escalation = { FinalReview = true, MaxRetriesPerUnit = 2, WorkerTimeoutSeconds = 600 },
         Budget = { MaxUsdPerTask = 5m },
-        Isolation = { WorktreeRoot = worktrees },
     };
 
     private async Task<(RunOutcome Outcome, Capture Observer, SqliteLedger Ledger, string Repo, string Run)> Execute(Policy policy, ExecutorDefinition def)
@@ -413,7 +412,7 @@ public sealed class LiveWorkflowTests(ITestOutputHelper output) : IDisposable
     [LiveFact]
     public async Task Architect_plans_gemini_implements_gates_verify_and_the_architect_reviews()
     {
-        var (outcome, observer, ledger, repo, runId) = await Execute(LivePolicy(_area.Worktrees), Live.Antigravity());
+        var (outcome, observer, ledger, repo, runId) = await Execute(LivePolicy(), Live.Antigravity());
         using var _ = ledger;
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
@@ -449,7 +448,7 @@ public sealed class LiveWorkflowTests(ITestOutputHelper output) : IDisposable
     public async Task A_worker_that_cannot_do_the_job_is_reported_failed_and_the_architect_takes_over_explicitly()
     {
         // No file grants: every Gemini attempt is auto-denied. It must be retried, then handed to the architect on the record.
-        var (outcome, observer, ledger, repo, runId) = await Execute(LivePolicy(_area.Worktrees), Live.Antigravity(d => d.Permissions.ScopeFilesToWorktree = false));
+        var (outcome, observer, ledger, repo, runId) = await Execute(LivePolicy(), Live.Antigravity(d => d.Permissions.ScopeFilesToWorktree = false));
         using var _ = ledger;
 
         // The faulted attempts were never accepted.

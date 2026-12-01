@@ -167,7 +167,7 @@ public sealed class OrchestratorTests : IDisposable
         var log = _repo.Git("log", "--format=%s", outcome.Branch);
         Assert.StartsWith("tokonomy(U2): Docs\ntokonomy(U1): Feature\ninitial", log, StringComparison.Ordinal);
         Assert.Equal("version 2 feature\n", _repo.Git("show", $"{outcome.Branch}:app.txt"));
-        Assert.DoesNotContain(_repo.Git("worktree", "list", "--porcelain").Split('\n'), l => l.Contains("run-1", StringComparison.Ordinal));
+        Assert.Single(_repo.Git("worktree", "list", "--porcelain").Split('\n'), l => l.StartsWith("worktree ", StringComparison.Ordinal));
         Assert.Equal(RunStatus.Pass, _ledger.GetRun("run-1")!.Status);
         Assert.True(File.Exists(Path.Combine(_config, "runs", "run-1", "transcript.jsonl")));
     }

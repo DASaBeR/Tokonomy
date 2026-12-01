@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Tokonomy.Runtime.Git;
 
@@ -11,35 +12,69 @@ public sealed record UnitDiff(IReadOnlyList<string> ChangedPaths, int AddedLines
     public bool AddedDependency => Dependencies.Any;
 }
 
-/// <summary>A configured worktree location that is not safe to use.</summary>
-public sealed class UnsafeWorktreeRootException(string message) : InvalidOperationException(message);
+public sealed record DirtyEntry(string Status, string Path);
+
+public sealed record DirtyStatus(bool IsDirty, IReadOnlyList<DirtyEntry> Entries)
+{
+    public string Summary => Entries.Count == 0
+        ? "clean"
+        : string.Join(", ", Entries.Take(10).Select(e => $"{e.Status}: {e.Path}"))
+          + (Entries.Count > 10 ? $" (+{Entries.Count - 10} more)" : "");
+}
+
+public sealed class WorkspaceLockedException(string message) : IOException(message);
 
 /// <summary>
-/// One worktree per run on branch <c>tokonomy/&lt;run-id&gt;</c>, one commit per accepted unit. Lives under
-/// <see cref="WorktreeRoot"/> (outside temp and outside the repository).
+/// In-place live workspace operating directly on <c>RepoRoot</c> on branch <c>tokonomy/&lt;run-id&gt;</c>
+/// (one commit per accepted unit).
 /// <para>
-/// Every git command for the worktree passes <c>--git-dir</c> and <c>--work-tree</c> explicitly, using the git dir
-/// recorded when the worktree was created. The worktree's own <c>.git</c> file is just a pointer the worker can rewrite;
-/// trusting it would let a worker aim Tokonomy's <c>reset --hard</c> or <c>commit</c> at another repository.
+/// Every git command passes <c>--git-dir</c> and <c>--work-tree</c> explicitly, using the git dir recorded at start.
+/// Attempts remain uncommitted; <see cref="ResetAsync"/> restores tracked files and removes only untracked
+/// non-ignored files created since the attempt baseline, never touching git-ignored files or pre-existing user files.
 /// </para>
 /// </summary>
-public sealed class RunWorkspace
+public sealed partial class RunWorkspace
 {
-    /// <summary>Paths Tokonomy itself writes inside the worktree; never part of a unit's diff.</summary>
-    public static readonly string[] ExcludedPathspecs = [":(exclude).tokonomy/tmp", ":(exclude).tokonomy/runs"];
+    /// <summary>Paths Tokonomy itself writes inside the repository; never part of a unit's diff.</summary>
+    public static readonly string[] ExcludedPathspecs = [":(exclude).tokonomy"];
+
+    private static async Task<string[]> StagingPathspecsAsync(GitCli git, string repoRoot, string? gitDir, CancellationToken ct)
+    {
+        var prefix = gitDir is null ? Array.Empty<string>() : ["--git-dir=" + gitDir, "--work-tree=" + repoRoot];
+        var tokonomyIgnored = !string.IsNullOrWhiteSpace(
+            await git.RunAsync(repoRoot, [.. prefix, "check-ignore", "--no-index", "--", ".tokonomy"], ct, allowFailure: true));
+        return tokonomyIgnored ? [] : ["--", ".", .. ExcludedPathspecs];
+    }
+
+    private async Task StageAllAsync(CancellationToken ct, bool allowFailure = false) =>
+        await Git(["add", "-A", .. await StagingPathspecsAsync(_git, Path, _gitDir, ct)], ct, allowFailure);
 
     private readonly GitCli _git;
     private readonly string _gitDir;
-    private readonly string _gitLink;
+    private readonly bool _gitIsDirectory;
+    private readonly string? _gitLink;
+    private readonly HashSet<string> _attemptUntrackedBaseline = new(StringComparer.Ordinal);
 
-    private RunWorkspace(GitCli git, string repoRoot, string path, string branch, string baseSha, string gitDir, string gitLink)
+    private RunWorkspace(
+        GitCli git,
+        string repoRoot,
+        string branch,
+        string baseSha,
+        string? originalBranch,
+        string originalHead,
+        string gitDir,
+        bool gitIsDirectory,
+        string? gitLink)
     {
         _git = git;
-        RepoRoot = repoRoot;
-        Path = path;
+        RepoRoot = System.IO.Path.GetFullPath(repoRoot);
+        Path = RepoRoot;
         Branch = branch;
         BaseSha = baseSha;
+        OriginalBranch = originalBranch;
+        OriginalHead = originalHead;
         _gitDir = gitDir;
+        _gitIsDirectory = gitIsDirectory;
         _gitLink = gitLink;
     }
 
@@ -47,119 +82,208 @@ public sealed class RunWorkspace
     public string Path { get; }
     public string Branch { get; }
     public string BaseSha { get; }
+    public string? OriginalBranch { get; }
+    public string OriginalHead { get; }
 
-    /// <summary>The worktree path for a run. Throws <see cref="UnsafeWorktreeRootException"/> when the root is unsafe.</summary>
-    public static string DefaultLocation(string repoRoot, string runId, string? root = null)
-    {
-        var effective = WorktreeRoot.Effective(root, repoRoot);
-        var problems = WorktreeRoot.Validate(effective, repoRoot);
-        if (problems.Count > 0)
-        {
-            throw new UnsafeWorktreeRootException(
-                $"Refusing to create worktrees in {effective ?? "(unknown)"}: {string.Join("; ", problems)}. Set isolation.worktree_root to a safe directory.");
-        }
-
-        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(System.IO.Path.GetFullPath(repoRoot))))[..8];
-        return System.IO.Path.Combine(effective!, hash, runId);
-    }
-
-    public static async Task<RunWorkspace> CreateAsync(GitCli git, string repoRoot, string runId, string baseSha, CancellationToken ct, string? location = null, string? root = null)
+    public static async Task<DirtyStatus> DirtyStatusAsync(GitCli git, string repoRoot, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(git);
-        var path = System.IO.Path.GetFullPath(location ?? DefaultLocation(repoRoot, runId, root));
-        if (WorktreeRoot.Overlaps(path, System.IO.Path.GetFullPath(repoRoot)))
+        var raw = await git.RunAsync(repoRoot, ["status", "--porcelain=v2", "--untracked-files=all", "-z"], ct);
+        var entries = new List<DirtyEntry>();
+        var tokens = raw.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < tokens.Length; i++)
         {
-            throw new UnsafeWorktreeRootException($"Refusing to create a worktree at {path}: it overlaps the repository.");
+            var t = tokens[i];
+            if (t.StartsWith("? ", StringComparison.Ordinal))
+            {
+                var p = t[2..];
+                if (!IsTokonomyPath(p))
+                {
+                    entries.Add(new DirtyEntry("untracked", p));
+                }
+            }
+            else if (t.StartsWith("1 ", StringComparison.Ordinal))
+            {
+                var parts = t.Split(' ', 9);
+                if (parts.Length >= 9 && !IsTokonomyPath(parts[8]))
+                {
+                    entries.Add(new DirtyEntry(DescribeStatus(parts[1]), parts[8]));
+                }
+            }
+            else if (t.StartsWith("2 ", StringComparison.Ordinal))
+            {
+                var parts = t.Split(' ', 10);
+                if (parts.Length >= 10 && !IsTokonomyPath(parts[9]))
+                {
+                    entries.Add(new DirtyEntry("renamed", parts[9]));
+                }
+
+                if (i + 1 < tokens.Length)
+                {
+                    i++; // porcelain v2 rename/copy includes an extra NUL-separated origPath
+                }
+            }
+            else if (t.StartsWith("u ", StringComparison.Ordinal))
+            {
+                var parts = t.Split(' ', 11);
+                if (parts.Length >= 11 && !IsTokonomyPath(parts[10]))
+                {
+                    entries.Add(new DirtyEntry("unmerged", parts[10]));
+                }
+            }
         }
 
+        return new DirtyStatus(entries.Count > 0, entries);
+    }
+
+    public static async Task<string> CommitDirtyAsync(GitCli git, string repoRoot, string message, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        await git.RunAsync(repoRoot, ["add", "-A", .. await StagingPathspecsAsync(git, repoRoot, null, ct)], ct);
+        var hasIdentity = !string.IsNullOrWhiteSpace(await git.RunAsync(repoRoot, ["config", "user.email"], ct, allowFailure: true));
+        List<string> args = hasIdentity ? [] : ["-c", "user.name=Tokonomy", "-c", "user.email=tokonomy@localhost"];
+        await git.RunAsync(repoRoot, [.. args, "commit", "--quiet", "--no-verify", "-m", message], ct);
+        return (await git.RunAsync(repoRoot, ["rev-parse", "HEAD"], ct)).Trim();
+    }
+
+    public static async Task<string?> StashDirtyAsync(GitCli git, string repoRoot, string runId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        var before = (await git.RunAsync(repoRoot, ["rev-parse", "--verify", "--quiet", "refs/stash"], ct, allowFailure: true)).Trim();
+        await git.RunAsync(repoRoot, ["stash", "push", "--include-untracked", "-m", $"tokonomy({runId}): pre-run stash", .. await StagingPathspecsAsync(git, repoRoot, null, ct)], ct);
+        var after = (await git.RunAsync(repoRoot, ["rev-parse", "--verify", "--quiet", "refs/stash"], ct, allowFailure: true)).Trim();
+        return after.Length > 0 && !string.Equals(after, before, StringComparison.Ordinal) ? after : after.Length > 0 ? after : null;
+    }
+
+    public static async Task<(bool Restored, string? Error)> RestoreStashAsync(GitCli git, string repoRoot, string stashRef, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        if (string.IsNullOrWhiteSpace(stashRef))
+        {
+            return (true, null);
+        }
+
+        var list = await git.RunAsync(repoRoot, ["stash", "list", "--format=%H %gd"], ct, allowFailure: true);
+        string? selector = null;
+        foreach (var line in list.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = line.Split(' ', 2);
+            if (parts.Length == 2 && string.Equals(parts[0], stashRef, StringComparison.OrdinalIgnoreCase))
+            {
+                selector = parts[1];
+                break;
+            }
+        }
+
+        var target = selector ?? stashRef;
+        try
+        {
+            await git.RunAsync(repoRoot, ["stash", "apply", "--index", target], ct);
+            if (selector is not null)
+            {
+                await git.RunAsync(repoRoot, ["stash", "drop", selector], ct, allowFailure: true);
+            }
+
+            return (true, null);
+        }
+        catch (GitException ex)
+        {
+            return (false, $"could not restore stash {target} cleanly (stash kept): {ex.Message}");
+        }
+    }
+
+    public static async Task<RunWorkspace> CreateAsync(GitCli git, string repoRoot, string runId, string baseSha, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        var fullRoot = System.IO.Path.GetFullPath(repoRoot);
         var branch = $"tokonomy/{runId}";
-        if (Directory.Exists(path) || File.Exists(path))
-        {
-            throw new GitException($"Worktree path already exists: {path}");
-        }
 
-        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-        if (WorktreeGuard.IsLink(System.IO.Path.GetDirectoryName(path)!))
-        {
-            throw new UnsafeWorktreeRootException($"Refusing to create a worktree under {System.IO.Path.GetDirectoryName(path)}: it is a link.");
-        }
+        var origBranch = (await git.RunAsync(fullRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], ct, allowFailure: true)).Trim();
+        var origHead = (await git.RunAsync(fullRoot, ["rev-parse", "HEAD"], ct)).Trim();
 
-        await git.RunAsync(repoRoot, ["worktree", "add", "--quiet", "-b", branch, path, baseSha], ct);
+        await git.RunAsync(fullRoot, ["checkout", "--quiet", "-b", branch, baseSha], ct);
 
-        // Recorded once, from a freshly created worktree nobody else has touched yet.
-        var gitDir = System.IO.Path.GetFullPath((await git.RunAsync(path, ["rev-parse", "--absolute-git-dir"], ct)).Trim());
-        var gitLink = await File.ReadAllTextAsync(System.IO.Path.Combine(path, ".git"), ct);
-        return new RunWorkspace(git, repoRoot, path, branch, baseSha, gitDir, gitLink);
+        var (gitDir, isDir, gitLink) = await ReadGitIdentityAsync(git, fullRoot, ct);
+        var ws = new RunWorkspace(git, fullRoot, branch, baseSha, origBranch.Length > 0 ? origBranch : null, origHead, gitDir, isDir, gitLink);
+        await ws.SnapshotUntrackedBaselineAsync(ct);
+        return ws;
     }
 
     /// <summary>
-    /// For <c>run --resume</c>: a fresh worktree on the run's EXISTING branch, at its tip (the last verified commit).
-    /// A worktree a crashed run left behind is never reused: whatever it holds that was not committed (unverified work
-    /// of the interrupted unit) is saved as a patch under <paramref name="salvageDirectory"/> first, then the old
-    /// worktree is removed the same safe way as any leftover.
+    /// Resumes in place on <c>RepoRoot</c> by verifying and checking out <c>tokonomy/&lt;run-id&gt;</c>. Any uncommitted
+    /// non-ignored changes left by an interrupted attempt are salvaged to <paramref name="salvageDirectory"/> first,
+    /// then reset cleanly back to the branch tip without touching ignored files.
     /// </summary>
-    /// <returns>The workspace and the path of the salvaged patch, if anything was salvaged.</returns>
     public static async Task<(RunWorkspace Workspace, string? Salvaged)> ReattachAsync(
-        GitCli git, string repoRoot, string runId, string baseSha, string salvageDirectory, CancellationToken ct, string? location = null, string? root = null)
+        GitCli git,
+        string repoRoot,
+        string runId,
+        string baseSha,
+        string salvageDirectory,
+        CancellationToken ct,
+        string? originalBranch = null,
+        string? originalHead = null)
     {
         ArgumentNullException.ThrowIfNull(git);
-        var path = System.IO.Path.GetFullPath(location ?? DefaultLocation(repoRoot, runId, root));
+        var fullRoot = System.IO.Path.GetFullPath(repoRoot);
         var branch = $"tokonomy/{runId}";
-        if ((await git.RunAsync(repoRoot, ["rev-parse", "--verify", "--quiet", $"refs/heads/{branch}"], ct, allowFailure: true)).Trim().Length == 0)
+        if ((await git.RunAsync(fullRoot, ["rev-parse", "--verify", "--quiet", $"refs/heads/{branch}"], ct, allowFailure: true)).Trim().Length == 0)
         {
             throw new GitException($"the run branch {branch} does not exist; nothing to resume");
         }
 
+        var currentBranch = (await git.RunAsync(fullRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], ct, allowFailure: true)).Trim();
+        var recBranch = originalBranch ?? (currentBranch.Length > 0 && currentBranch != branch ? currentBranch : null);
+        var recHead = originalHead ?? baseSha;
+
+        var (gitDir, isDir, gitLink) = await ReadGitIdentityAsync(git, fullRoot, ct);
+        var ws = new RunWorkspace(git, fullRoot, branch, baseSha, recBranch, recHead, gitDir, isDir, gitLink);
+
         string? salvaged = null;
-        if (Directory.Exists(path) || File.Exists(path))
+        var dirty = await DirtyStatusAsync(git, fullRoot, ct);
+        if (dirty.IsDirty)
         {
-            salvaged = await SalvageAsync(git, repoRoot, runId, path, salvageDirectory, ct);
-            if (await RemoveLeftoverAsync(git, repoRoot, path, ct) is { } stuck)
+            await ws.StageAllAsync(ct, allowFailure: true);
+            var patch = await ws.Git(["diff", "--cached", "--binary", "HEAD"], ct, allowFailure: true);
+            if (patch.Trim().Length > 0)
             {
-                throw new GitException($"the interrupted run's worktree could not be removed safely: {stuck}");
+                Directory.CreateDirectory(salvageDirectory);
+                salvaged = System.IO.Path.Combine(salvageDirectory, $"interrupted-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.patch");
+                await File.WriteAllTextAsync(salvaged, patch, ct);
             }
+
+            var tip = (await ws.Git(["rev-parse", "HEAD"], ct)).Trim();
+            await ws.ResetAsync(tip, ct);
         }
 
-        await git.RunAsync(repoRoot, ["worktree", "prune"], ct, allowFailure: true);
-        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-        if (WorktreeGuard.IsLink(System.IO.Path.GetDirectoryName(path)!))
+        if (!string.Equals(currentBranch, branch, StringComparison.Ordinal))
         {
-            throw new UnsafeWorktreeRootException($"Refusing to create a worktree under {System.IO.Path.GetDirectoryName(path)}: it is a link.");
+            await ws.Git(["checkout", "--quiet", branch], ct);
         }
 
-        await git.RunAsync(repoRoot, ["worktree", "add", "--quiet", path, branch], ct);
-        var gitDir = System.IO.Path.GetFullPath((await git.RunAsync(path, ["rev-parse", "--absolute-git-dir"], ct)).Trim());
-        var gitLink = await File.ReadAllTextAsync(System.IO.Path.Combine(path, ".git"), ct);
-        return (new RunWorkspace(git, repoRoot, path, branch, baseSha, gitDir, gitLink), salvaged);
+        await ws.SnapshotUntrackedBaselineAsync(ct);
+        return (ws, salvaged);
     }
 
-    /// <summary>
-    /// Saves the uncommitted changes of a leftover worktree as a patch, read through the repository's own record of
-    /// that worktree (never the worktree's possibly rewritten <c>.git</c> pointer). Returns the patch path, or null when
-    /// there was nothing to save or the worktree is not one git knows.
-    /// </summary>
-    private static async Task<string?> SalvageAsync(GitCli git, string repoRoot, string runId, string path, string salvageDirectory, CancellationToken ct)
+    public async Task SnapshotUntrackedBaselineAsync(CancellationToken ct)
     {
-        var common = (await git.RunAsync(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct)).Trim();
-        var adminDir = System.IO.Path.Combine(common, "worktrees", runId);
-        if (!Directory.Exists(adminDir) || !Directory.Exists(path) || WorktreeGuard.FindLinks(path).Count > 0)
+        _attemptUntrackedBaseline.Clear();
+        foreach (var path in await UntrackedNonIgnoredAsync(ct))
         {
-            return null;
+            _attemptUntrackedBaseline.Add(path);
         }
-
-        List<string> wt = ["--git-dir=" + adminDir, "--work-tree=" + path];
-        await git.RunAsync(path, [.. wt, "add", "-A", "--", ".", .. ExcludedPathspecs], ct, allowFailure: true);
-        var patch = await git.RunAsync(path, [.. wt, "diff", "--cached", "--binary", "HEAD"], ct, allowFailure: true);
-        if (patch.Trim().Length == 0)
-        {
-            return null;
-        }
-
-        Directory.CreateDirectory(salvageDirectory);
-        var file = System.IO.Path.Combine(salvageDirectory, $"interrupted-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.patch");
-        await File.WriteAllTextAsync(file, patch, ct);
-        return file;
     }
+
+    public void KeepUntrackedPaths(IEnumerable<string> paths)
+    {
+        foreach (var p in paths)
+        {
+            _attemptUntrackedBaseline.Add(p);
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> UntrackedNonIgnoredAsync(CancellationToken ct) =>
+        ParseFileList(await Git(["ls-files", "-z", "--others", "--exclude-standard"], ct));
 
     /// <summary>The run branch's commits after <paramref name="since"/>, oldest first, as (sha, subject).</summary>
     public async Task<IReadOnlyList<(string Sha, string Subject)>> CommitsSinceAsync(string since, CancellationToken ct) =>
@@ -175,18 +299,18 @@ public sealed class RunWorkspace
     public async Task ReturnToBranchAsync(CancellationToken ct)
     {
         await Git(["checkout", "--quiet", "--force", Branch], ct);
-        await Git(["clean", "-fdq", "-e", ".tokonomy/tmp"], ct);
+        await CleanNewUntrackedAsync(ct);
     }
 
-    /// <summary>Runs git against this worktree only, never trusting the worktree's <c>.git</c> pointer.</summary>
+    /// <summary>Runs git against this repository only, using the recorded git dir and work tree.</summary>
     private Task<string> Git(IEnumerable<string> args, CancellationToken ct, bool allowFailure = false) =>
         _git.RunAsync(Path, ["--git-dir=" + _gitDir, "--work-tree=" + Path, .. args], ct, allowFailure);
 
     public async Task<string> HeadAsync(CancellationToken ct) => (await Git(["rev-parse", "HEAD"], ct)).Trim();
 
     /// <summary>
-    /// Checks that the worktree's <c>.git</c> pointer is still the file git wrote. If it was replaced (by a link, a
-    /// directory or other content) it is put back and a description of the tampering is returned; null when intact.
+    /// Verifies that <c>.git</c> in the workspace was not replaced by a link or tampered with.
+    /// In an in-place repository <c>.git</c> is a directory; in an external worktree it is a pointer file.
     /// </summary>
     public string? VerifyGitLink()
     {
@@ -199,6 +323,13 @@ public sealed class RunWorkspace
                 problem = ".git was replaced by a link";
                 WorktreeGuard.DeleteFile(Path, ".git");
             }
+            else if (_gitIsDirectory)
+            {
+                if (!Directory.Exists(full))
+                {
+                    problem = ".git directory is missing or was replaced";
+                }
+            }
             else if (Directory.Exists(full))
             {
                 problem = ".git was replaced by a directory";
@@ -209,7 +340,7 @@ public sealed class RunWorkspace
                 problem = current is null ? ".git was deleted" : ".git was rewritten";
             }
 
-            if (problem is not null)
+            if (problem is not null && !_gitIsDirectory && _gitLink is not null)
             {
                 WorktreeGuard.WriteAllText(Path, ".git", _gitLink);
             }
@@ -225,7 +356,7 @@ public sealed class RunWorkspace
     /// <summary>Stages everything (except Tokonomy's own paths) and diffs against <paramref name="since"/>.</summary>
     public async Task<UnitDiff> DiffAsync(string since, CancellationToken ct)
     {
-        await Git(["add", "-A", "--", ".", .. ExcludedPathspecs], ct);
+        await StageAllAsync(ct);
         var numstat = await Git(["diff", "--cached", "--numstat", "--no-renames", since], ct);
         var paths = new List<string>();
         int added = 0, deleted = 0;
@@ -237,7 +368,6 @@ public sealed class RunWorkspace
                 continue;
             }
 
-            // Binary files report "-"; count them as one line each so they still register as changes.
             added += parts[0] == "-" ? 1 : int.Parse(parts[0], CultureInfo.InvariantCulture);
             deleted += parts[1] == "-" ? 0 : int.Parse(parts[1], CultureInfo.InvariantCulture);
             paths.Add(parts[2].Trim());
@@ -250,19 +380,18 @@ public sealed class RunWorkspace
 
     public async Task<string> CommitAsync(string message, CancellationToken ct)
     {
-        await Git(["add", "-A", "--", ".", .. ExcludedPathspecs], ct);
-        // Gates already ran; repo hooks are skipped so they cannot alter accepted content. A fallback identity is
-        // used only when the user has none configured.
+        await StageAllAsync(ct);
         var hasIdentity = !string.IsNullOrWhiteSpace(await Git(["config", "user.email"], ct, allowFailure: true));
         List<string> args = hasIdentity ? [] : ["-c", "user.name=Tokonomy", "-c", "user.email=tokonomy@localhost"];
         await Git([.. args, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", message], ct);
+        await SnapshotUntrackedBaselineAsync(ct);
         return await HeadAsync(ct);
     }
 
     /// <summary>
-    /// Saves the worktree's current non-ignored partial changes (tracked + untracked, never git-ignored secrets)
+    /// Saves the workspace's current non-ignored partial changes (tracked + untracked, never git-ignored secrets)
     /// onto <paramref name="sideBranch"/> branched from <paramref name="resetToSha"/>, then checks back out
-    /// <see cref="Branch"/> and resets the worktree cleanly to <paramref name="resetToSha"/>.
+    /// <see cref="Branch"/> and resets cleanly to <paramref name="resetToSha"/>.
     /// </summary>
     public async Task<string> CommitSideBranchAsync(
         string sideBranch, string resetToSha, string message, CancellationToken ct, IReadOnlyCollection<string>? keepLinks = null)
@@ -277,7 +406,7 @@ public sealed class RunWorkspace
         await Git(["checkout", "--quiet", "-B", sideBranch], ct);
         try
         {
-            await Git(["add", "-A", "--", ".", .. ExcludedPathspecs], ct);
+            await StageAllAsync(ct);
             var hasIdentity = !string.IsNullOrWhiteSpace(await Git(["config", "user.email"], ct, allowFailure: true));
             List<string> args = hasIdentity ? [] : ["-c", "user.name=Tokonomy", "-c", "user.email=tokonomy@localhost"];
             await Git([.. args, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", message], ct);
@@ -290,7 +419,7 @@ public sealed class RunWorkspace
         }
     }
 
-    /// <summary>Applies a previously captured unified diff patch into the worktree (no-op when empty).</summary>
+    /// <summary>Applies a previously captured unified diff patch into the workspace (no-op when empty).</summary>
     public async Task ApplyPatchAsync(string patchFile, CancellationToken ct)
     {
         if (!File.Exists(patchFile) || new FileInfo(patchFile).Length == 0)
@@ -302,69 +431,103 @@ public sealed class RunWorkspace
     }
 
     /// <summary>
-    /// Discards everything since <paramref name="sha"/>. Ignored files (deps, build output) are kept. Links that lead
-    /// outside the worktree are removed first (except <paramref name="keepLinks"/>, e.g. links a prepare step created),
-    /// so git never writes tracked files through one.
+    /// Restores tracked files to <paramref name="sha"/> and deletes only untracked non-ignored files created after
+    /// the current attempt baseline. Never runs a blanket <c>git clean</c>, and never touches ignored or pre-existing files.
+    /// Retries on transient Windows file locks before raising <see cref="WorkspaceLockedException"/>.
     /// </summary>
     public async Task ResetAsync(string sha, CancellationToken ct, IReadOnlyCollection<string>? keepLinks = null)
     {
         var keep = new HashSet<string>(keepLinks ?? [], StringComparer.OrdinalIgnoreCase);
         WorktreeGuard.Unlink(WorktreeGuard.FindLinks(Path).Where(l => l.Escapes && !keep.Contains(l.RelativePath)));
         VerifyGitLink();
-        await Git(["reset", "--quiet", "--hard", sha], ct);
-        await Git(["clean", "-fdq", "-e", ".tokonomy/tmp"], ct);
-    }
 
-    /// <summary>
-    /// Removes the worktree. Returns null on success, or why the directory was left in place.
-    /// <para>
-    /// <c>git worktree remove --force</c> follows junctions on Windows and deletes what they point to (verified with
-    /// git for Windows), so every link inside the worktree is removed as a link first, and if any link cannot be
-    /// removed the worktree is left on disk rather than risk deleting files outside it.
-    /// </para>
-    /// </summary>
-    public async Task<string?> RemoveAsync(CancellationToken ct)
-    {
-        var stuck = WorktreeGuard.Unlink(WorktreeGuard.FindLinks(Path));
-        var remaining = stuck.Count > 0 ? stuck : WorktreeGuard.FindLinks(Path);
-        if (remaining.Count > 0)
-        {
-            return $"left the worktree at {Path} in place: it still contains links ({string.Join(", ", remaining.Take(5).Select(l => l.RelativePath))}) and removing it could follow them";
-        }
-
-        VerifyGitLink();
-
-        // Windows can hold file locks briefly after processes exit (AV scanners, build servers): retry.
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                await _git.RunAsync(RepoRoot, ["worktree", "remove", "--force", Path], ct);
-                RemoveEmptyParent();
-                return null;
+                await Git(["reset", "--quiet", "--hard", sha], ct);
+                break;
             }
             catch (GitException) when (attempt < 4)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt), ct);
-                WorktreeGuard.Unlink(WorktreeGuard.FindLinks(Path));
+                await Task.Delay(TimeSpan.FromMilliseconds(150 * attempt), ct);
             }
-            catch (GitException ex)
-            {
-                await _git.RunAsync(RepoRoot, ["worktree", "prune"], ct, allowFailure: true);
-                return $"could not remove the worktree at {Path}: {ex.Message}";
-            }
+        }
+
+        await CleanNewUntrackedAsync(ct);
+    }
+
+    public async Task RestoreTrackedFilesAsync(IEnumerable<string> relativePaths, CancellationToken ct)
+    {
+        var paths = relativePaths.Where(p => !IsTokonomyPath(p)).ToList();
+        if (paths.Count == 0)
+        {
+            return;
+        }
+
+        await Git(["checkout", "--", .. paths], ct);
+    }
+
+    public async Task DeleteUntrackedFilesAsync(IEnumerable<string> relativePaths, CancellationToken ct)
+    {
+        foreach (var rel in relativePaths.Where(p => !IsTokonomyPath(p)))
+        {
+            await DeleteFileWithBackoffAsync(rel, ct);
         }
     }
 
+    public async Task<(bool Ok, string? Error)> SwitchToOriginalBranchAsync(CancellationToken ct)
+    {
+        var dirty = await DirtyStatusAsync(_git, Path, ct);
+        if (dirty.IsDirty)
+        {
+            return (false, $"working tree has uncommitted changes ({dirty.Summary}); commit or stash them before switching branches");
+        }
+
+        var target = OriginalBranch ?? OriginalHead;
+        await Git(["checkout", "--quiet", target], ct);
+        return (true, null);
+    }
+
+    public async Task<(bool Merged, string? HeadSha, string? Error)> MergeIntoOriginalBranchAsync(CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(OriginalBranch))
+        {
+            return (false, null, "HEAD was detached when the run started; merge manually with `git merge " + Branch + "`");
+        }
+
+        var dirty = await DirtyStatusAsync(_git, Path, ct);
+        if (dirty.IsDirty)
+        {
+            return (false, null, $"working tree has uncommitted changes ({dirty.Summary}); commit or stash them before merging");
+        }
+
+        await Git(["checkout", "--quiet", OriginalBranch], ct);
+        try
+        {
+            await Git(["merge", "--no-edit", Branch], ct);
+            var sha = await HeadAsync(ct);
+            return (true, sha, null);
+        }
+        catch (GitException ex)
+        {
+            await Git(["merge", "--abort"], ct, allowFailure: true);
+            await Git(["checkout", "--quiet", Branch], ct, allowFailure: true);
+            return (false, null, $"merge conflict merging {Branch} into {OriginalBranch} (both branches preserved): {ex.Message}");
+        }
+    }
+
+    /// <summary>In-place workspaces live directly on <see cref="RepoRoot"/> and are never deleted on run completion.</summary>
+    public static Task<string?> RemoveAsync(CancellationToken ct) => Task.FromResult<string?>(null);
+
     /// <summary>
-    /// Untracked files git ignores, with fully ignored directories collapsed to one entry ending in <c>/</c>. Changes
-    /// there never appear in a diff, so they are where a worker could hide something that a gate then runs.
+    /// Untracked files git ignores, with fully ignored directories collapsed to one entry ending in <c>/</c>.
     /// </summary>
     public async Task<IReadOnlySet<string>> IgnoredEntriesAsync(CancellationToken ct)
     {
         var output = await Git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], ct);
         var result = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in output.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(p => !p.StartsWith(".tokonomy/", StringComparison.Ordinal)))
+        foreach (var entry in output.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(p => !IsTokonomyPath(p)))
         {
             await AddIgnoredAsync(entry, result, ct);
         }
@@ -372,12 +535,6 @@ public sealed class RunWorkspace
         return result;
     }
 
-    /// <summary>
-    /// <c>--directory</c> collapses a folder whose content is all ignored into one entry, even when the folder itself matches no ignore
-    /// rule (for example <c>frontend/</c> that holds only <c>node_modules/</c> and <c>.next/</c> left by an earlier attempt). Denying
-    /// that folder would stop the worker writing any new file in it, so it is expanded into the ignored entries inside it. A
-    /// folder an ignore rule names itself (<c>node_modules/</c>) stays one entry.
-    /// </summary>
     private async Task AddIgnoredAsync(string entry, HashSet<string> result, CancellationToken ct)
     {
         if (!entry.EndsWith('/'))
@@ -392,7 +549,7 @@ public sealed class RunWorkspace
         if (!info.Exists || info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
             !string.IsNullOrWhiteSpace(await Git(["check-ignore", "--no-index", "--", relative], ct, allowFailure: true)))
         {
-            result.Add(entry);   // missing, a link, or ignored by a rule that names it: deny it as one entry
+            result.Add(entry);
             return;
         }
 
@@ -404,8 +561,8 @@ public sealed class RunWorkspace
     }
 
     /// <summary>
-    /// The files a gate environment receives: tracked plus new non-ignored files, as git lists them through the
-    /// recorded git dir (never the worktree's own <c>.git</c> pointer). Tokonomy's paths are left out.
+    /// The files a gate environment receives: tracked plus new non-ignored files on the live branch.
+    /// Ignored files and <c>.tokonomy/</c> are excluded.
     /// </summary>
     public async Task<IReadOnlyList<string>> SourceFilesAsync(CancellationToken ct) =>
         ParseFileList(await Git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ct));
@@ -417,55 +574,135 @@ public sealed class RunWorkspace
         return ParseFileList(await git.RunAsync(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ct));
     }
 
+    /// <summary>Computes SHA-256 hashes of tracked and non-ignored untracked files for user-edit detection.</summary>
+    public async Task<Dictionary<string, string>> CaptureContentHashesAsync(CancellationToken ct)
+    {
+        var files = await SourceFilesAsync(ct);
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var rel in files)
+        {
+            try
+            {
+                var full = WorktreeGuard.ResolveInside(Path, rel);
+                if (!File.Exists(full) || WorktreeGuard.IsLink(full))
+                {
+                    continue;
+                }
+
+                var bytes = WorktreeGuard.ReadAllText(Path, rel, maxBytes: 8 * 1024 * 1024);
+                if (bytes is null)
+                {
+                    // Large file: hash raw bytes if safe
+                    var len = new FileInfo(full).Length;
+                    hashes[rel] = $"size:{len}";
+                    continue;
+                }
+
+                hashes[rel] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(bytes)));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return hashes;
+    }
+
+    private async Task CleanNewUntrackedAsync(CancellationToken ct)
+    {
+        var current = await UntrackedNonIgnoredAsync(ct);
+        foreach (var rel in current)
+        {
+            if (_attemptUntrackedBaseline.Contains(rel))
+            {
+                continue;
+            }
+
+            await DeleteFileWithBackoffAsync(rel, ct);
+        }
+    }
+
+    private async Task DeleteFileWithBackoffAsync(string rel, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                WorktreeGuard.DeleteFile(Path, rel);
+                CleanupEmptyParents(rel);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 4)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(150 * attempt), ct);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new WorkspaceLockedException($"file '{rel}' is locked by another process: {ex.Message}");
+            }
+        }
+    }
+
+    private void CleanupEmptyParents(string relative)
+    {
+        var dir = System.IO.Path.GetDirectoryName(relative.Replace('/', System.IO.Path.DirectorySeparatorChar));
+        while (!string.IsNullOrEmpty(dir))
+        {
+            var full = System.IO.Path.Combine(Path, dir);
+            if (!Directory.Exists(full) || WorktreeGuard.IsLink(full) || Directory.EnumerateFileSystemEntries(full).Any())
+            {
+                break;
+            }
+
+            try
+            {
+                Directory.Delete(full, recursive: false);
+            }
+            catch (IOException)
+            {
+                break;
+            }
+
+            dir = System.IO.Path.GetDirectoryName(dir);
+        }
+    }
+
+    private static async Task<(string GitDir, bool IsDirectory, string? GitLink)> ReadGitIdentityAsync(GitCli git, string repoRoot, CancellationToken ct)
+    {
+        var gitDir = System.IO.Path.GetFullPath((await git.RunAsync(repoRoot, ["rev-parse", "--absolute-git-dir"], ct)).Trim());
+        var dotGit = System.IO.Path.Combine(repoRoot, ".git");
+        if (WorktreeGuard.IsLink(dotGit))
+        {
+            throw new WorktreeEscapeException(".git cannot be a symbolic link or junction");
+        }
+
+        var isDir = Directory.Exists(dotGit);
+        string? gitLink = isDir ? null : await File.ReadAllTextAsync(dotGit, ct);
+        return (gitDir, isDir, gitLink);
+    }
+
     private static List<string> ParseFileList(string output) =>
         output.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Where(p => !p.StartsWith(".tokonomy/", StringComparison.Ordinal))
+            .Where(p => !IsTokonomyPath(p))
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-    /// <summary>
-    /// Removes a worktree left behind by an interrupted run, the same safe way as <see cref="RemoveAsync"/>: links are
-    /// removed as links first, and the directory is left alone if any remain. Returns null on success, else why not.
-    /// </summary>
-    public static async Task<string?> RemoveLeftoverAsync(GitCli git, string repoRoot, string path, CancellationToken ct)
+    private static bool IsTokonomyPath(string path) =>
+        path.Equals(".tokonomy", StringComparison.Ordinal) || path.StartsWith(".tokonomy/", StringComparison.Ordinal);
+
+    private static string DescribeStatus(string xy)
     {
-        ArgumentNullException.ThrowIfNull(git);
-        if (Directory.Exists(path))
+        if (xy.Contains('D', StringComparison.Ordinal))
         {
-            if (WorktreeGuard.IsLink(path))
-            {
-                return $"{path} is itself a link; not touching it";
-            }
-
-            var stuck = WorktreeGuard.Unlink(WorktreeGuard.FindLinks(path));
-            if (stuck.Count > 0 || WorktreeGuard.FindLinks(path).Count > 0)
-            {
-                return $"{path} still contains links that could not be removed; remove them by hand first";
-            }
+            return "deleted";
         }
 
-        await git.RunAsync(repoRoot, ["worktree", "remove", "--force", path], ct, allowFailure: true);
-        await git.RunAsync(repoRoot, ["worktree", "prune"], ct, allowFailure: true);
-        return Directory.Exists(path) ? $"git could not remove {path}" : null;
-    }
+        if (xy.Contains('A', StringComparison.Ordinal))
+        {
+            return "added";
+        }
 
-    /// <summary>The per-repository folder (<c>&lt;root&gt;/&lt;hash&gt;</c>) is removed once its last worktree is gone.</summary>
-    private void RemoveEmptyParent()
-    {
-        try
-        {
-            var parent = System.IO.Path.GetDirectoryName(Path);
-            if (parent is not null && Directory.Exists(parent) && !WorktreeGuard.IsLink(parent) && !Directory.EnumerateFileSystemEntries(parent).Any())
-            {
-                Directory.Delete(parent, recursive: false);
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
+        return "modified";
     }
 
     private async Task<string?> ShowAsync(string rev, string path, CancellationToken ct)
@@ -482,7 +719,7 @@ public sealed class RunWorkspace
         }
         catch (IOException)
         {
-            return null;   // a link or an unreadable file: not something a dependency check should follow
+            return null;
         }
     }
 }
