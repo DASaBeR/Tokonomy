@@ -44,9 +44,11 @@ public static class ClaudeSettings
             }
         }
 
-        // Always protect .git and .tokonomy.
+        // Always protect .git and .tokonomy (both relative and absolute forms).
         AddPathRules(".git", denyRead: true, isDir: true);
         AddPathRules(".tokonomy", denyRead: true, isDir: true);
+        AddPathRules(Path.Combine(root, ".git"), denyRead: true, isDir: true);
+        AddPathRules(Path.Combine(root, ".tokonomy"), denyRead: true, isDir: true);
 
         // Built-in secret globs as defense in depth.
         foreach (var glob in new[] { "**/.env", "**/.env.*", "**/*.pem", "**/*.pfx", "**/*.key", "**/secrets.json", "**/.npmrc", "**/.pypirc" })
@@ -56,7 +58,7 @@ public static class ClaudeSettings
             AddRule("Write", glob);
         }
 
-        var collapsed = AgySettings.CollapseRestrictions(restrictions ?? [], 300);
+        var collapsed = AgySettings.CollapseRestrictions(restrictions ?? [], int.MaxValue);
         foreach (var r in collapsed.Items)
         {
             var isDir = r.RelativePath.EndsWith('/');

@@ -8,6 +8,7 @@ using Tokonomy.Core.Model;
 using Tokonomy.Core.Supervision;
 using Tokonomy.Runtime.Decisions;
 using Tokonomy.Runtime.Executors;
+using Tokonomy.Runtime.Gates.Isolation;
 using Tokonomy.Runtime.Git;
 
 namespace Tokonomy.Runtime.Orchestration;
@@ -326,12 +327,208 @@ public sealed partial class RunOrchestrator
 
     internal sealed record UserEditStep(UserEditOutcome Outcome, string? Note = null, IReadOnlyList<string>? KeptFiles = null);
 
+    private async Task<PreRunExecutorResult> EnsureGateConsentsAsync(
+        RunRequest request, IGateExecutionProvider provider, IRunObserver observer, CancellationToken ct)
+    {
+        var requireConsent = executorFactory is null || request.EnforceLiveWorkspaceConsents;
+        if (!provider.IsIsolated)
+        {
+            if (!requireConsent || ConsentsStore.HasHostGateConsent(request.Artifacts.ConfigDirectory))
+            {
+                return new PreRunExecutorResult(true, false, "host-unsafe consented", null, null);
+            }
+
+            var answered = (request.Resume?.Decisions ?? ledger.ListDecisions(request.RunId))
+                .FirstOrDefault(r => r.Decision.Type == DecisionType.HostGateConsent && r.Answer is not null);
+            var answer = answered?.Answer;
+            if (answer is null)
+            {
+                var seq = ledger.ListDecisions(request.RunId).Count + 1;
+                var decision = new PendingDecision(
+                    string.Create(CultureInfo.InvariantCulture, $"dec_{request.RunId}_{seq}"),
+                    request.RunId,
+                    null,
+                    DecisionType.HostGateConsent,
+                    "gate_execution.provider is 'host-unsafe': build/test commands (and any code the worker writes) will run directly on this host machine with your privileges. Allow host gate execution in this repository?",
+                    [
+                        new DecisionOption("approve", "Allow host-unsafe in this repo", "Record host-gate consent in .tokonomy/consents.yaml and continue"),
+                        new DecisionOption("abort", "Abort run", "Stop before executing any gate or worker"),
+                    ],
+                    DefaultOptionId: "abort",
+                    SecuritySensitive: true,
+                    _clock.UtcNow);
+                answer = await RaisePreRunDecisionAsync(request, decision, ct);
+                if (answer is null)
+                {
+                    return new PreRunExecutorResult(false, true, "host-unsafe unconsented", null,
+                        $"host gate consent required ({decision.Id}); answer with `tokonomy decide {decision.Id} approve`");
+                }
+            }
+
+            if (answer.OptionId == "approve")
+            {
+                ConsentsStore.RecordHostGateConsent(request.Artifacts.ConfigDirectory, $"approved by {answer.Source.Display()}");
+                return new PreRunExecutorResult(true, false, "host-unsafe consented", answer.Source.Display(), null);
+            }
+
+            return new PreRunExecutorResult(false, false, "host-unsafe aborted", null,
+                "aborted: host-unsafe gate execution requires consent");
+        }
+
+        if (provider is ContainerGateProvider container)
+        {
+            var insp = container.SelectedImage.Inspection;
+            if (insp.StrippedSettings.Count > 0)
+            {
+                observer.Warning("Stripped unsafe settings from repository container config (official-image fallback is available via gate_execution.container.use_repo_config: false): " +
+                                 string.Join(", ", insp.StrippedSettings));
+            }
+
+            if (insp.FloatingTags.Count > 0)
+            {
+                observer.Warning("Repository container config uses floating tag(s): " + string.Join(", ", insp.FloatingTags) + " (pinned digest will be recorded at runtime).");
+            }
+
+            if (!requireConsent)
+            {
+                return new PreRunExecutorResult(true, false, "container ready", null, null);
+            }
+
+            if (insp.HasUntrustedBase)
+            {
+                var target = string.Join(", ", insp.UntrustedBaseImages);
+                if (!ConsentsStore.HasContainerBaseConsent(request.Artifacts.ConfigDirectory, target, insp.ConfigHash))
+                {
+                    var answered = (request.Resume?.Decisions ?? ledger.ListDecisions(request.RunId))
+                        .FirstOrDefault(r => r.Decision.Type == DecisionType.ContainerBaseConsent && r.Answer is not null);
+                    var answer = answered?.Answer;
+                    if (answer is null)
+                    {
+                        var seq = ledger.ListDecisions(request.RunId).Count + 1;
+                        var decision = new PendingDecision(
+                            string.Create(CultureInfo.InvariantCulture, $"dec_{request.RunId}_{seq}"),
+                            request.RunId,
+                            null,
+                            DecisionType.ContainerBaseConsent,
+                            $"Repository container config uses non-official base image(s): {target} (hash {insp.ConfigHash[..12]}). Allow pulling/running this image for isolated gates?",
+                            [
+                                new DecisionOption("approve", "Allow this image in this repo", "Record consent for this container config hash in .tokonomy/consents.yaml"),
+                                new DecisionOption("abort", "Abort run", "Stop so you can review or switch to official fallback images"),
+                            ],
+                            DefaultOptionId: "abort",
+                            SecuritySensitive: true,
+                            _clock.UtcNow);
+                        answer = await RaisePreRunDecisionAsync(request, decision, ct);
+                        if (answer is null)
+                        {
+                            return new PreRunExecutorResult(false, true, "container base unconsented", null,
+                                $"container base image consent required ({decision.Id}); answer with `tokonomy decide {decision.Id} approve`");
+                        }
+                    }
+
+                    if (answer.OptionId != "approve")
+                    {
+                        return new PreRunExecutorResult(false, false, "container base aborted", null,
+                            $"aborted: untrusted container base image '{target}' was not approved");
+                    }
+
+                    ConsentsStore.RecordContainerBaseConsent(request.Artifacts.ConfigDirectory, target, insp.ConfigHash, answer.Source.Display());
+                }
+            }
+
+            if (insp.HasLifecycleOrFeatures)
+            {
+                var target = string.Join("; ", insp.Features.Concat(insp.LifecycleCommands));
+                if (!ConsentsStore.HasContainerLifecycleConsent(request.Artifacts.ConfigDirectory, target, insp.ConfigHash))
+                {
+                    var answered = (request.Resume?.Decisions ?? ledger.ListDecisions(request.RunId))
+                        .FirstOrDefault(r => r.Decision.Type == DecisionType.ContainerLifecycleConsent && r.Answer is not null);
+                    var answer = answered?.Answer;
+                    if (answer is null)
+                    {
+                        var seq = ledger.ListDecisions(request.RunId).Count + 1;
+                        var decision = new PendingDecision(
+                            string.Create(CultureInfo.InvariantCulture, $"dec_{request.RunId}_{seq}"),
+                            request.RunId,
+                            null,
+                            DecisionType.ContainerLifecycleConsent,
+                            $"Repository container config declares features/lifecycle scripts ({target}; hash {insp.ConfigHash[..12]}). They run only inside the container, never on the host. Allow for this config hash?",
+                            [
+                                new DecisionOption("approve", "Allow inside container", "Record consent for this container config hash in .tokonomy/consents.yaml"),
+                                new DecisionOption("abort", "Abort run", "Stop before building or running repository container config"),
+                            ],
+                            DefaultOptionId: "abort",
+                            SecuritySensitive: true,
+                            _clock.UtcNow);
+                        answer = await RaisePreRunDecisionAsync(request, decision, ct);
+                        if (answer is null)
+                        {
+                            return new PreRunExecutorResult(false, true, "container lifecycle unconsented", null,
+                                $"container lifecycle consent required ({decision.Id}); answer with `tokonomy decide {decision.Id} approve`");
+                        }
+                    }
+
+                    if (answer.OptionId != "approve")
+                    {
+                        return new PreRunExecutorResult(false, false, "container lifecycle aborted", null,
+                            "aborted: repository container lifecycle scripts/features were not approved");
+                    }
+
+                    ConsentsStore.RecordContainerLifecycleConsent(request.Artifacts.ConfigDirectory, target, insp.ConfigHash, answer.Source.Display());
+                }
+            }
+        }
+
+        return new PreRunExecutorResult(true, false, "gate ready", null, null);
+    }
+
     private async Task<PreRunExecutorResult> EnsureLiveExecutorConsentAsync(RunRequest request, IRunObserver observer, CancellationToken ct)
     {
+        var primary = await EnsureSingleExecutorConsentAsync(
+            request, request.ExecutorName, request.Executor, request.ExecutorDetectedVersion, observer, ct);
+        if (!primary.Ok)
+        {
+            return primary;
+        }
+
+        if (request.StrongExecutor is not null
+            && !string.IsNullOrWhiteSpace(request.StrongExecutorName)
+            && !string.Equals(request.StrongExecutorName, request.ExecutorName, StringComparison.OrdinalIgnoreCase)
+            && (request.AllowEscalation || request.Mode is ExecutionMode.Review or ExecutionMode.Supervise))
+        {
+            var strong = await EnsureSingleExecutorConsentAsync(
+                request, request.StrongExecutorName, request.StrongExecutor, request.StrongExecutorDetectedVersion, observer, ct);
+            if (!strong.Ok)
+            {
+                return strong;
+            }
+
+            var combinedStatus = $"{primary.VerificationStatus}; strong '{request.StrongExecutorName}': {strong.VerificationStatus}";
+            var combinedConsent = (primary.ConsentDetail, strong.ConsentDetail) switch
+            {
+                (null, null) => null,
+                (not null, null) => primary.ConsentDetail,
+                (null, not null) => $"{request.StrongExecutorName}: {strong.ConsentDetail}",
+                _ => $"{primary.ConsentDetail}; {request.StrongExecutorName}: {strong.ConsentDetail}",
+            };
+            return new PreRunExecutorResult(true, false, combinedStatus, combinedConsent, null);
+        }
+
+        return primary;
+    }
+
+    private async Task<PreRunExecutorResult> EnsureSingleExecutorConsentAsync(
+        RunRequest request,
+        string executorName,
+        ExecutorDefinition definition,
+        string? detectedVersion,
+        IRunObserver observer,
+        CancellationToken ct)
+    {
         var report = ExecutorVerificationStore.Evaluate(
-            request.ExecutorName,
-            request.Executor,
-            request.ExecutorDetectedVersion,
+            executorName,
+            definition,
+            detectedVersion,
             request.ExecutorVerificationPath);
         var verificationStatus = report.IsVerifiedForLiveWorkspace
             ? $"verified ({report.DetectedVersion ?? "unknown"})"
@@ -342,32 +539,33 @@ public sealed partial class RunOrchestrator
             return new PreRunExecutorResult(true, false, verificationStatus, null, null);
         }
 
-        observer.Warning($"Executor '{request.ExecutorName}' is unverified for live-workspace secret protection: {report.Reason}");
+        observer.Warning($"Executor '{executorName}' is unverified for live-workspace secret protection: {report.Reason}");
         var requireConsent = executorFactory is null || request.EnforceLiveWorkspaceConsents;
         if (!requireConsent)
         {
             return new PreRunExecutorResult(true, false, verificationStatus, "test-bypass", null);
         }
 
-        if (ConsentsStore.HasExecutorConsent(request.Artifacts.ConfigDirectory, request.ExecutorName, report.DetectedVersion))
+        if (ConsentsStore.HasExecutorConsent(request.Artifacts.ConfigDirectory, executorName, report.DetectedVersion))
         {
             return new PreRunExecutorResult(true, false, verificationStatus,
                 $"consented in .tokonomy/consents.yaml (version {report.DetectedVersion ?? "unknown"})", null);
         }
 
         var answered = (request.Resume?.Decisions ?? ledger.ListDecisions(request.RunId))
-            .FirstOrDefault(r => r.Decision.Type == DecisionType.ExecutorConsent && r.Answer is not null);
+            .FirstOrDefault(r => r.Decision.Type == DecisionType.ExecutorConsent
+                                 && r.Answer is not null
+                                 && r.Decision.Context.Contains($"'{executorName}'", StringComparison.Ordinal));
         DecisionAnswer? answer = answered?.Answer;
-        PendingDecision decision;
         if (answer is null)
         {
             var seq = ledger.ListDecisions(request.RunId).Count + 1;
-            decision = new PendingDecision(
+            var decision = new PendingDecision(
                 string.Create(CultureInfo.InvariantCulture, $"dec_{request.RunId}_{seq}"),
                 request.RunId,
                 null,
                 DecisionType.ExecutorConsent,
-                $"Executor '{request.ExecutorName}' ({report.DetectedVersion ?? "unknown version"}) has not passed live secret-deny verification ({report.Reason}). Allow running it in the live workspace for this repository?",
+                $"Executor '{executorName}' ({report.DetectedVersion ?? "unknown version"}) has not passed live secret-deny verification ({report.Reason}). Allow running it in the live workspace for this repository?",
                 [
                     new DecisionOption("approve", "Allow in this repository", "Record consent in .tokonomy/consents.yaml for this executor version and continue"),
                     new DecisionOption("abort", "Abort run", "Stop before running the worker in your repository"),
@@ -385,13 +583,13 @@ public sealed partial class RunOrchestrator
 
         if (answer.OptionId == "approve")
         {
-            ConsentsStore.RecordExecutorConsent(request.Artifacts.ConfigDirectory, request.ExecutorName, report.DetectedVersion, report.Reason);
+            ConsentsStore.RecordExecutorConsent(request.Artifacts.ConfigDirectory, executorName, report.DetectedVersion, report.Reason);
             return new PreRunExecutorResult(true, false, verificationStatus,
                 $"consented by {answer.Source.Display()} (version {report.DetectedVersion ?? "unknown"})", null);
         }
 
         return new PreRunExecutorResult(false, false, verificationStatus, null,
-            $"aborted: executor '{request.ExecutorName}' is unverified for live-workspace secret protection");
+            $"aborted: executor '{executorName}' is unverified for live-workspace secret protection");
     }
 
     private async Task<PreRunDirtyResult> HandleDirtyWorkspaceAsync(RunRequest request, CancellationToken ct)

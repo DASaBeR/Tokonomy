@@ -178,7 +178,7 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
             checks.Add(new("gates", gate.DisplayName, found is null ? Level.Fail : Level.Ok, found ?? $"'{gate.Cmd[0]}' not on PATH"));
         }
 
-        checks.AddRange(LiveWorkspaceChecks(config, execName, exec));
+        checks.AddRange(await LiveWorkspaceChecksAsync(config, execName, exec, cancellationToken));
         checks.AddRange(await GateExecutionChecks(policy, repo, removeGateEnvs, cancellationToken));
 
         // Ledger.
@@ -277,9 +277,36 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
         checks.Add(new("gate isolation", provider.Name,
             !status.Available ? Level.Fail : provider.IsIsolated ? Level.Ok : Level.Warn,
             provider.IsIsolated ? status.Detail : "NOT ISOLATED: gates and prepare steps run code the worker wrote on this machine with your privileges"));
+        if (!provider.IsIsolated)
+        {
+            var consented = Tokonomy.Runtime.Executors.ConsentsStore.HasHostGateConsent(Path.Combine(repo, TokonomyConfig.DirectoryName));
+            checks.Add(new("gate isolation", "host-unsafe consent", consented ? Level.Warn : Level.Warn,
+                consented ? "per-repo consent recorded in .tokonomy/consents.yaml (gates still run with host privileges)" : "not yet consented; first run will require HostGateConsent"));
+        }
+
         if (gx.NetworkPolicy == GateExecutionConfig.NetworkFull)
         {
             checks.Add(new("gate isolation", "network", Level.Warn, "network_policy: full lets code under test reach the internet, your LAN and this machine's network services"));
+        }
+
+        if (provider is ContainerGateProvider container)
+        {
+            checks.Add(new("gate isolation", "container image", Level.Ok, $"{container.SelectedImage.Image} ({container.SelectedImage.Source})"));
+            if (container.SelectedImage.Inspection.StrippedSettings.Count > 0)
+            {
+                checks.Add(new("gate isolation", "repo container stripped", Level.Warn,
+                    $"stripped unsafe settings: {string.Join(", ", container.SelectedImage.Inspection.StrippedSettings)}"));
+            }
+
+            if (remove)
+            {
+                foreach (var note in await container.RecoverAsync(includeKept: true, ct))
+                {
+                    checks.Add(new("gate isolation", "leftover container", note.EndsWith(": removed", StringComparison.Ordinal) ? Level.Ok : Level.Warn, note));
+                }
+            }
+
+            return checks;
         }
 
         if (provider is not WindowsSandboxProvider sandbox)
@@ -313,7 +340,7 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
         return checks;
     }
 
-    private static List<Check> LiveWorkspaceChecks(TokonomyConfig config, string execName, ExecutorDefinition exec)
+    private async Task<List<Check>> LiveWorkspaceChecksAsync(TokonomyConfig config, string execName, ExecutorDefinition exec, CancellationToken ct)
     {
         var checks = new List<Check>();
         var policy = config.Policy;
@@ -323,7 +350,8 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
                 $"worker_read_allow opens {policy.Isolation.WorkerReadAllow.Count} ignored path/glob(s) for reading in the live workspace: {string.Join(", ", policy.Isolation.WorkerReadAllow.Take(5))}"));
         }
 
-        var report = ExecutorVerificationStore.Evaluate(execName, exec, detectedVersion: null);
+        var detectedVersion = await Tokonomy.Runtime.Executors.ExecutorVersionProbe.DetectAsync(runner, exec, config.RepoRoot, ct);
+        var report = ExecutorVerificationStore.Evaluate(execName, exec, detectedVersion);
         if (report.IsVerifiedForLiveWorkspace)
         {
             checks.Add(new("isolation", $"executor verify ({execName})", Level.Ok, report.Reason));

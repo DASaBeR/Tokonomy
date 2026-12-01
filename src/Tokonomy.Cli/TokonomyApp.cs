@@ -51,6 +51,7 @@ public static class TokonomyApp
             config.AddCommand<BuildCommand>("build").WithDescription("Do everything in one go: set up, plan, confirm, build and verify, merge.")
                 .WithExample("build", "\"a responsive landing page for a SaaS product\"");
             config.AddCommand<InitCommand>("init").WithDescription("Guided setup: pick who plans and who codes (no files to edit).");
+            config.AddCommand<SetupCommand>("setup").WithDescription("Guided setup and isolation self-test for Windows Sandbox, Podman, or Docker.");
             config.AddCommand<DoctorCommand>("doctor").WithDescription("Check git, executors, capabilities, API keys and gate tools.");
             config.AddCommand<PlanCommand>("plan").WithDescription("Step by step: only plan (see the plan, then use `run`).")
                 .WithExample("plan", "\"Add rate limiting to /login\"");

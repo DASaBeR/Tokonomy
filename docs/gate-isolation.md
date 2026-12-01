@@ -48,9 +48,12 @@ Then run `tokonomy doctor`. Its *gate isolation* rows should show `ok` for `wind
 ```
 RunOrchestrator ──► IGateExecutionProvider            (GateExecutionFactory: config → provider, no fallback)
                      ├─ WindowsSandboxProvider        (wsb start / exec / stop, GateEnvStore for recovery)
-                     └─ HostUnsafeGateProvider        (explicit opt-in: the pre-2.5 behavior)
+                     ├─ ContainerGateProvider         (podman / docker hardened container, repo config inspection)
+                     └─ HostUnsafeGateProvider        (explicit opt-in + per-repo HostGateConsent)
 CommandGate ──► IGateEnvironment.RunAsync(GateCommand) → GateCommandResult
 ```
+
+Use `tokonomy setup` to detect your OS/edition, install or verify Windows Sandbox / Podman / Docker (with explicit consent and Docker Desktop licence notices), and run the active isolation self-test (`tokonomy setup --verify`). Live container tests can be run with `TOKONOMY_LIVE_CONTAINER=1`.
 
 Per run:
 

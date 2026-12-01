@@ -55,7 +55,7 @@ public sealed class InitSettings : CommonSettings
     public string? Worker { get; init; }
 
     [CommandOption("--isolation <MODE>")]
-    [Description("Where the worker's code is tested: windows-sandbox (safe, default) or host-unsafe (directly on this computer).")]
+    [Description("Where the worker's code is tested: windows-sandbox, container (Podman/Docker), or host-unsafe (directly on this computer).")]
     public string? Isolation { get; init; }
 
     [CommandOption("--worker-shell <MODE>")]

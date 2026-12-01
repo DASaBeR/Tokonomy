@@ -391,6 +391,15 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             }
         }
 
+        var executorDetectedVersion = services.ExecutorFactory is null
+            ? await Tokonomy.Runtime.Executors.ExecutorVersionProbe.DetectAsync(runner, executor, config.RepoRoot, cancellationToken)
+            : null;
+        var strongExecutorDetectedVersion = services.ExecutorFactory is null && strongExecutor is not null
+            ? (string.Equals(strongExecutorName, executorName, StringComparison.OrdinalIgnoreCase)
+                ? executorDetectedVersion
+                : await Tokonomy.Runtime.Executors.ExecutorVersionProbe.DetectAsync(runner, strongExecutor, config.RepoRoot, cancellationToken))
+            : null;
+
         IDecisionGate decisionGate = Ui.IsInteractive(console)
             ? new InteractiveDecisionGate(console)
             : new PolicyDecisionGate(policy.Decisions);
@@ -411,6 +420,8 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 Executor = executor,
                 StrongExecutorName = strongExecutorName,
                 StrongExecutor = strongExecutor,
+                ExecutorDetectedVersion = executorDetectedVersion,
+                StrongExecutorDetectedVersion = strongExecutorDetectedVersion,
                 Mode = modeKind,
                 ExtraTests = extraTestsOverride,
                 ReportsDir = settings.ReportsDir,

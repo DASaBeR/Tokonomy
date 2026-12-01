@@ -182,25 +182,33 @@ Gates and prepare steps run code from the worktree: tests, build scripts and pac
 
 ```yaml
 gate_execution:
-  provider: windows-sandbox        # or host-unsafe
+  provider: windows-sandbox        # windows-sandbox | container | host-unsafe
   network_policy: none             # gates: none (default) | full
   prepare_network: full            # prepare steps on the base commit: full (default) | none
   startup_timeout_seconds: 180     # boot + readiness
   resource_limits:
-    memory_mb: 4096                # per sandbox VM (Windows Sandbox has no CPU limit)
+    memory_mb: 4096                # per sandbox VM / container
   artifact_limits:
-    max_snapshot_mb: 512           # source copied into the VM
+    max_snapshot_mb: 512           # source copied into the VM / container
     max_dependencies_mb: 4096      # archive produced by prepare
     max_log_kb: 1024               # tail kept per command
     max_report_mb: 16              # test report collected per command
-  cleanup_policy: always           # always | keep-on-failure (keeps host-side folders; the VM is always destroyed)
+  container:                       # used when provider: container
+    runtime: auto                  # auto (prefers podman, then docker) | podman | docker
+    image: null                    # optional pinned image override (never :latest)
+    dockerfile: null               # optional relative path to Dockerfile
+    devcontainer: null             # optional relative path to devcontainer.json
+    use_repo_config: true          # inspect & use repo Dockerfile / devcontainer.json
+    pids_limit: 256                # --pids-limit inside gate containers
+  cleanup_policy: always           # always | keep-on-failure (keeps host-side folders; the VM/container is always destroyed)
   toolchains: []                   # host folders mapped read-only, e.g. ["C:/Program Files/dotnet"]
 ```
 
 | Provider | What happens |
 |---|---|
 | `windows-sandbox` | Each gate batch (the baseline, every attempt, every takeover check) gets a **fresh Windows Sandbox VM**, destroyed right after. The VM receives a copy of the worktree's files (what git lists: no `.git`, no `.tokonomy`, no ignored files, nothing reached through a link) mapped **read-only**, plus read-only toolchain folders and one empty writable results folder. The worktree, repository, profile, temp and other drives are never mapped. Networking is off unless `network_policy: full`; clipboard, printer, audio, video and GPU are always off. |
-| `host-unsafe` | Commands run in the worktree on this machine with your privileges and a scrubbed environment (the behavior before gate isolation). For development, tests and trusted tasks. `run`, `doctor` and config validation all warn about it. |
+| `container` | Cross-platform isolated OCI container via **Podman** (preferred) or **Docker**. Mounts the guarded source snapshot read-only and one empty writable results folder, forcing `--network none` (unless `network_policy: full`), `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--pids-limit`, and memory limits. Repo `Dockerfile` / `devcontainer.json` configs are inspected first (stripping privileged/host-mount/network/cap flags and prompting for per-repo consent on untrusted base images or lifecycle scripts); otherwise pinned official language images are selected automatically. |
+| `host-unsafe` | Commands run in the worktree on this machine with your privileges and a scrubbed environment (the behavior before gate isolation). Requires explicit one-time per-repo `HostGateConsent` in `.tokonomy/consents.yaml`, and `run`, `doctor` and config validation keep warning while enabled. |
 
 **Prepare and dependencies.** With `windows-sandbox`, prepare steps run once in their own VM on the base commit, before any worker, with `prepare_network`. Everything they create that is not part of the source (`node_modules`, `.venv`, `obj/`), plus the package caches (NuGet, npm, pip), is packed into one archive inside that VM. The host stores the archive **without unpacking it** and maps it read-only into every gate VM, which unpacks it before copying the source. Gates then run offline. Conventions that make this work:
 

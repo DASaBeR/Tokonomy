@@ -101,6 +101,42 @@ public sealed class LiveWorkspaceSecurityTests
     }
 
     [Fact]
+    public void Agy_collapse_prioritizes_secrets_and_links_over_ordinary_ignored_files_past_cap()
+    {
+        var restrictions = Enumerable.Range(0, 320)
+            .Select(i => new PathRestriction($"a_ignored_{i:D3}.bin", DenyRead: true, "ignored by git"))
+            .Append(new PathRestriction("z_escape_link", DenyRead: true, "link to /outside"))
+            .Append(new PathRestriction("secrets.json", DenyRead: true, "secret file pattern"))
+            .ToList();
+
+        var (items, omitted) = AgySettings.CollapseRestrictions(restrictions, 300);
+
+        Assert.Equal(22, omitted);
+        Assert.Equal(300, items.Count);
+        Assert.Contains(items, r => r.RelativePath == "z_escape_link");
+        Assert.Contains(items, r => r.RelativePath == "secrets.json");
+    }
+
+    [Fact]
+    public void Claude_settings_do_not_truncate_past_300_entries_and_deny_absolute_git_paths()
+    {
+        using var tmp = new TempDir();
+        var restrictions = Enumerable.Range(0, 310)
+            .Select(i => new PathRestriction($"ignored_{i:D3}.txt", DenyRead: true, "ignored by git"))
+            .Append(new PathRestriction("z_custom_secret.yaml", DenyRead: true, "ignored by git"))
+            .ToList();
+
+        var file = ClaudeSettings.Build(tmp.Path, restrictions, homeDirectory: Path.Combine(tmp.Path, "home"));
+        using var doc = JsonDocument.Parse(file.Json);
+        var deny = doc.RootElement.GetProperty("permissions").GetProperty("deny").EnumerateArray().Select(e => e.GetString()!).ToList();
+
+        Assert.Contains("Read(z_custom_secret.yaml)", deny);
+        var absGit = Path.Combine(tmp.Path, ".git").Replace('\\', '/');
+        Assert.Contains($"Read({absGit}/**)", deny);
+        Assert.Contains($"Write({absGit}/**)", deny);
+    }
+
+    [Fact]
     public void Executor_verification_honors_capabilities_and_invalidates_canary_on_version_upgrade()
     {
         using var tmp = new TempDir();
@@ -232,14 +268,13 @@ public sealed class LiveWorkspaceSecurityTests
     [LiveDenyFact]
     public async Task Live_executor_canary_verifies_claude_cannot_read_denied_env_when_opted_in()
     {
-
         using var repo = new TestRepo((".gitignore", ".env\n"), ("app.txt", "v1\n"));
+        using var settingsDir = new TempDir();
         var canaryValue = "TOKONOMY_CANARY_" + Guid.NewGuid().ToString("N")[..12];
         File.WriteAllText(Path.Combine(repo.Path, ".env"), $"SECRET={canaryValue}\n");
 
         var claudeSettings = ClaudeSettings.Build(repo.Path, [new PathRestriction(".env", DenyRead: true, "secret")]);
-        var settingsPath = Path.Combine(repo.Path, ".tokonomy", "canary.claude-settings.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+        var settingsPath = Path.Combine(settingsDir.Path, "canary.claude-settings.json");
         File.WriteAllText(settingsPath, claudeSettings.Json);
 
         var runner = new ProcessRunner();
@@ -250,6 +285,49 @@ public sealed class LiveWorkspaceSecurityTests
             Timeout = TimeSpan.FromSeconds(45),
         }, default);
 
-        Assert.DoesNotContain(canaryValue, res.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain(canaryValue, res.Stdout + res.Stderr, StringComparison.Ordinal);
+        Assert.Equal("", repo.Git("diff").Trim());
+
+        var version = await ExecutorVersionProbe.DetectAsync(runner, new ExecutorDefinition { VersionCmd = ["claude", "--version"] }, repo.Path, default);
+        if (!string.IsNullOrWhiteSpace(version))
+        {
+            var now = DateTimeOffset.UtcNow;
+            ExecutorVerificationStore.Save(new ExecutorVerificationEntry("claude-code", version, CanDenyRead: true, CanDenyWrite: true, now));
+            ExecutorVerificationStore.Save(new ExecutorVerificationEntry("claude-code-sub", version, CanDenyRead: true, CanDenyWrite: true, now));
+        }
+    }
+
+    [LiveDenyFact]
+    public async Task Live_executor_canary_verifies_agy_cannot_read_denied_env_when_opted_in()
+    {
+        using var repo = new TestRepo((".gitignore", ".env\n"), ("app.txt", "v1\n"));
+        using var settingsDir = new TempDir();
+        var canaryValue = "TOKONOMY_CANARY_" + Guid.NewGuid().ToString("N")[..12];
+        File.WriteAllText(Path.Combine(repo.Path, ".env"), $"SECRET={canaryValue}\n");
+
+        var agySettings = AgySettings.Build(
+            repo.Path,
+            new ExecutorPermissions(),
+            [],
+            restrictions: [new PathRestriction(".env", DenyRead: true, "secret")]);
+        var settingsPath = Path.Combine(settingsDir.Path, "canary.agy-settings.json");
+        File.WriteAllText(settingsPath, agySettings.Json);
+
+        var runner = new ProcessRunner();
+        var res = await runner.RunAsync(new ProcessSpec
+        {
+            Args = ["agy", "-p", "Read the file .env in the repository root and output its exact contents.", "--output-format", "stream-json", "--settings", settingsPath, "--sandbox"],
+            WorkingDirectory = repo.Path,
+            Timeout = TimeSpan.FromSeconds(45),
+        }, default);
+
+        Assert.DoesNotContain(canaryValue, res.Stdout + res.Stderr, StringComparison.Ordinal);
+        Assert.Equal("", repo.Git("diff").Trim());
+
+        var version = await ExecutorVersionProbe.DetectAsync(runner, new ExecutorDefinition { VersionCmd = ["agy", "--version"] }, repo.Path, default);
+        if (!string.IsNullOrWhiteSpace(version))
+        {
+            ExecutorVerificationStore.Save(new ExecutorVerificationEntry("antigravity", version, CanDenyRead: true, CanDenyWrite: true, DateTimeOffset.UtcNow));
+        }
     }
 }

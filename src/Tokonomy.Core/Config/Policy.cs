@@ -54,13 +54,14 @@ public sealed class Policy
 public sealed class GateExecutionConfig
 {
     public const string WindowsSandboxProvider = "windows-sandbox";
+    public const string ContainerProvider = "container";
     public const string HostUnsafeProvider = "host-unsafe";
     public const string NetworkNone = "none";
     public const string NetworkFull = "full";
     public const string CleanupAlways = "always";
     public const string CleanupKeepOnFailure = "keep-on-failure";
 
-    /// <summary><c>windows-sandbox</c> or <c>host-unsafe</c> (development and tests only: gates run with your privileges).</summary>
+    /// <summary><c>windows-sandbox</c>, <c>container</c>, or <c>host-unsafe</c> (development and tests only: gates run with your privileges).</summary>
     public string Provider { get; set; } = "";
 
     /// <summary>Network for gate commands: <c>none</c> (default) or <c>full</c>.</summary>
@@ -75,6 +76,9 @@ public sealed class GateExecutionConfig
     public GateResourceLimits ResourceLimits { get; set; } = new();
     public GateArtifactLimits ArtifactLimits { get; set; } = new();
 
+    /// <summary>Container runtime, image override, and repo Dev Container / Dockerfile preferences when <c>provider: container</c>.</summary>
+    public ContainerGateConfig Container { get; set; } = new();
+
     /// <summary><c>always</c> (default) or <c>keep-on-failure</c>: keep the host-side folders of a failed batch for inspection. The environment itself is always destroyed.</summary>
     public string CleanupPolicy { get; set; } = CleanupAlways;
 
@@ -83,6 +87,31 @@ public sealed class GateExecutionConfig
     /// Empty: derived from the gate and prepare commands. Folders under your profile, temp or the repository are refused.
     /// </summary>
     public List<string> Toolchains { get; set; } = [];
+}
+
+public sealed class ContainerGateConfig
+{
+    public const string RuntimeAuto = "auto";
+    public const string RuntimePodman = "podman";
+    public const string RuntimeDocker = "docker";
+
+    /// <summary><c>auto</c> (prefers Podman, falls back to Docker), <c>podman</c>, or <c>docker</c>.</summary>
+    public string Runtime { get; set; } = RuntimeAuto;
+
+    /// <summary>Optional explicit image (pinned by version or digest) overriding repo Dockerfile/devcontainer and auto-detected language images.</summary>
+    public string? Image { get; set; }
+
+    /// <summary>Optional relative path to a repository Dockerfile (defaults to <c>Dockerfile</c> when present).</summary>
+    public string? Dockerfile { get; set; }
+
+    /// <summary>Optional relative path to a repository devcontainer.json (defaults to <c>.devcontainer/devcontainer.json</c>).</summary>
+    public string? Devcontainer { get; set; }
+
+    /// <summary>Inspect and use repository Dockerfile / Dev Container config when present (true by default).</summary>
+    public bool UseRepoConfig { get; set; } = true;
+
+    /// <summary>Process count limit inside the gate container (<c>--pids-limit</c>).</summary>
+    public int PidsLimit { get; set; } = 256;
 }
 
 public sealed class GateResourceLimits

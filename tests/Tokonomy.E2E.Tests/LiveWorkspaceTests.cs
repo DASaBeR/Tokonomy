@@ -460,6 +460,61 @@ public sealed class LiveWorkspaceTests : IDisposable
         Assert.Contains("Merge conflict", console.Output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Distinct_unverified_strong_executor_requires_consent_in_review_mode()
+    {
+        var policy = SimplePolicy();
+        policy.Executors.Default = "agy";
+        policy.Executors.Strong = "codex";
+
+        var verifiedPrimary = new ExecutorDefinition
+        {
+            Cmd = ["agy", "run"],
+            Capabilities = { CanDenyRead = true, CanDenyWrite = true, VerifiedVersion = "1.5.20" },
+        };
+        var unverifiedStrong = new ExecutorDefinition { Cmd = ["codex", "exec"] };
+        var artifacts = new RunArtifacts(_config, "run-strong-consent");
+        var contract = new Contract
+        {
+            Task = "t",
+            Units = [new WorkUnit { Id = "U1", Title = "u1", Spec = "s", Files = ["app.txt"] }],
+        };
+        _ledger.StartRun(new RunRecord
+        {
+            Id = "run-strong-consent",
+            Strategy = "review",
+            TaskId = "t",
+            Repo = _repo.Path,
+            BaseSha = _repo.Head,
+            Status = RunStatus.Planned,
+            Started = DateTimeOffset.UtcNow,
+        });
+        var gate = new ScriptedGate(_ => null);
+        var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => new FakeExecutor(), decisionGate: gate);
+
+        var outcome = await orchestrator.RunAsync(new RunRequest
+        {
+            RunId = "run-strong-consent",
+            Contract = contract,
+            RepoRoot = _repo.Path,
+            BaseSha = _repo.Head,
+            Policy = policy,
+            ExecutorName = "agy",
+            Executor = verifiedPrimary,
+            ExecutorDetectedVersion = "1.5.20",
+            StrongExecutorName = "codex",
+            StrongExecutor = unverifiedStrong,
+            StrongExecutorDetectedVersion = "0.123.0",
+            Mode = ExecutionMode.Review,
+            UseGates = false,
+            Artifacts = artifacts,
+            EnforceLiveWorkspaceConsents = true,
+        }, null, default);
+
+        Assert.Equal(RunStatus.AwaitingDecision, outcome.Status);
+        Assert.Contains(gate.Asked, d => d.Type == DecisionType.ExecutorConsent && d.Context.Contains("'codex'", StringComparison.Ordinal));
+    }
+
     private sealed class EditBetweenUnitsObserver(Action onBeforeUnit2Attempt) : IRunObserver
     {
         private bool _triggered;

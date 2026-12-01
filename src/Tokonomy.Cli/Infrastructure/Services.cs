@@ -4,8 +4,10 @@ using Tokonomy.Core.Config;
 using Tokonomy.Llm.Providers;
 using Tokonomy.Runtime.Config;
 using Tokonomy.Runtime.Executors;
+using Tokonomy.Runtime.Gates.Isolation;
 using Tokonomy.Runtime.Process;
 using Tokonomy.Runtime.Providers;
+using Tokonomy.Runtime.Setup;
 
 namespace Tokonomy.Cli.Infrastructure;
 
@@ -18,6 +20,15 @@ public sealed class Services
     public Func<ExecutorSession, IExecutor>? ExecutorFactory { get; init; }
 
     public Func<string, string?> GetEnvironmentVariable { get; init; } = Environment.GetEnvironmentVariable;
+
+    /// <summary>Optional system probe override for <c>tokonomy setup</c> tests.</summary>
+    public Func<IProcessRunner, ISystemProbe>? SystemProbeFactory { get; init; }
+
+    /// <summary>Optional gate provider override for <c>tokonomy setup</c> self-test tests.</summary>
+    public Func<string, IGateExecutionProvider>? SelfTestProviderFactory { get; init; }
+
+    /// <summary>Optional override path for <c>~/.tokonomy/setup-state.json</c> (used by tests).</summary>
+    public string? SetupStatePath { get; init; }
 
     private static IProvider CreateProvider(TokonomyConfig config, PriceTable prices) =>
         config.Policy.ArchitectProvider.Kind switch

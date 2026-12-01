@@ -400,17 +400,18 @@ public static class ConfigLoader
         switch (g.Provider)
         {
             case GateExecutionConfig.WindowsSandboxProvider:
+            case GateExecutionConfig.ContainerProvider:
                 break;
             case GateExecutionConfig.HostUnsafeProvider:
                 yield return new(Severity.Warning, file, null,
                     "gate_execution.provider is host-unsafe: gates run code the worker wrote on this machine with your privileges (development and trusted tasks only).");
                 break;
             case "":
-                yield return new(Severity.Error, file, null, "gate_execution.provider is required: windows-sandbox or host-unsafe.");
+                yield return new(Severity.Error, file, null, "gate_execution.provider is required: windows-sandbox, container, or host-unsafe.");
                 break;
             default:
                 yield return new(Severity.Error, file, null,
-                    $"gate_execution.provider '{g.Provider}' is not supported; use '{GateExecutionConfig.WindowsSandboxProvider}' or '{GateExecutionConfig.HostUnsafeProvider}'.");
+                    $"gate_execution.provider '{g.Provider}' is not supported; use '{GateExecutionConfig.WindowsSandboxProvider}', '{GateExecutionConfig.ContainerProvider}', or '{GateExecutionConfig.HostUnsafeProvider}'.");
                 break;
         }
 
@@ -447,9 +448,43 @@ public static class ConfigLoader
             yield return new(Severity.Error, file, null, $"gate_execution.{key} must be positive.");
         }
 
-        if (g.ResourceLimits.MemoryMb is > 0 and < 1024)
+        if (g.ResourceLimits.MemoryMb is > 0 and < 1024 && g.Provider == GateExecutionConfig.WindowsSandboxProvider)
         {
             yield return new(Severity.Warning, file, null, "gate_execution.resource_limits.memory_mb below 1024 is unlikely to boot Windows Sandbox.");
+        }
+
+        if (g.Container.Runtime is not (ContainerGateConfig.RuntimeAuto or ContainerGateConfig.RuntimePodman or ContainerGateConfig.RuntimeDocker))
+        {
+            yield return new(Severity.Error, file, null,
+                $"gate_execution.container.runtime '{g.Container.Runtime}' must be 'auto', 'podman', or 'docker'.");
+        }
+
+        if (g.Container.PidsLimit <= 0)
+        {
+            yield return new(Severity.Error, file, null, "gate_execution.container.pids_limit must be positive.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(g.Container.Image))
+        {
+            var img = g.Container.Image.Trim();
+            if (img.EndsWith(":latest", StringComparison.OrdinalIgnoreCase) && !img.Contains("@sha256:", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return new(Severity.Error, file, null,
+                    "gate_execution.container.image cannot use a floating ':latest' tag; pin a specific version or '@sha256:...' digest.");
+            }
+        }
+
+        foreach (var (key, relPath) in new[] { ("dockerfile", g.Container.Dockerfile), ("devcontainer", g.Container.Devcontainer) })
+        {
+            if (relPath is null)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(relPath) || Path.IsPathRooted(relPath) || relPath.Contains("..", StringComparison.Ordinal))
+            {
+                yield return new(Severity.Error, file, null, $"gate_execution.container.{key} '{relPath}' must be a relative path inside the repository.");
+            }
         }
 
         foreach (var toolchain in g.Toolchains.Where(t => !Path.IsPathFullyQualified(Environment.ExpandEnvironmentVariables(t))))

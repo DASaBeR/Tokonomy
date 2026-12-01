@@ -84,6 +84,9 @@ public sealed record RunRequest
     /// <summary>Optional detected version of <see cref="ExecutorName"/> for live-workspace verification lookup.</summary>
     public string? ExecutorDetectedVersion { get; init; }
 
+    /// <summary>Optional detected version of <see cref="StrongExecutorName"/> for live-workspace verification lookup.</summary>
+    public string? StrongExecutorDetectedVersion { get; init; }
+
     /// <summary>Optional override path for <c>executor-verification.json</c> (used by tests).</summary>
     public string? ExecutorVerificationPath { get; init; }
 
@@ -288,6 +291,25 @@ public sealed partial class RunOrchestrator(
                 Units = [],
                 Error = $"gate isolation unavailable: {ex.Message}",
             };
+        }
+
+        if (provider is not null)
+        {
+            var gateConsent = await EnsureGateConsentsAsync(request, provider, observer, ct);
+            if (!gateConsent.Ok)
+            {
+                var preStatus = gateConsent.AwaitingDecision ? RunStatus.AwaitingDecision : RunStatus.Fail;
+                ledger.FinishRun(request.RunId, preStatus, _clock.UtcNow);
+                return new RunOutcome
+                {
+                    Status = preStatus,
+                    Branch = "",
+                    HeadSha = request.BaseSha,
+                    TotalUsd = budget.Spent,
+                    Units = [],
+                    Error = gateConsent.Error,
+                };
+            }
         }
 
         // Pre-run live-workspace checks: executor secret-deny verification/consent and dirty working tree.
@@ -1805,7 +1827,29 @@ public sealed partial class RunOrchestrator(
             throw new GateIsolationUnavailableException($"{provider.Name}: {status.Detail}");
         }
 
-        request.Artifacts.Append("gate_execution", new { provider = provider.Name, isolated = provider.IsIsolated, status.Detail });
+        if (provider is ContainerGateProvider container)
+        {
+            request.Artifacts.Append("gate_execution", new
+            {
+                provider = provider.Name,
+                isolated = provider.IsIsolated,
+                status.Detail,
+                runtime = container.ResolveRuntimeExecutable(),
+                image = container.SelectedImage.Image,
+                image_source = container.SelectedImage.Source,
+                digest = container.ResolvedDigest,
+                stripped_settings = container.SelectedImage.Inspection.StrippedSettings,
+            });
+            foreach (var note in await container.RecoverAsync(includeKept: false, ct))
+            {
+                observer.Warning($"Cleaned up a gate container left by an earlier run: {note}");
+            }
+        }
+        else
+        {
+            request.Artifacts.Append("gate_execution", new { provider = provider.Name, isolated = provider.IsIsolated, status.Detail });
+        }
+
         if (!provider.IsIsolated)
         {
             observer.Warning("gate_execution.provider is host-unsafe: gates and prepare steps run code the worker wrote ON THIS MACHINE with your privileges. Use it for development and trusted tasks only.");

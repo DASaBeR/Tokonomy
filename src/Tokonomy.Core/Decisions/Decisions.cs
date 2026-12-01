@@ -13,6 +13,8 @@ public enum DecisionType
     EndOfRunBranch,
     ExecutorConsent,
     HostGateConsent,
+    ContainerBaseConsent,
+    ContainerLifecycleConsent,
     ProtectedPath,
     NewDependency,
     HumanReview,
@@ -75,6 +77,8 @@ public static class DecisionSecurity
         DecisionType.ShellApproval or
         DecisionType.ExecutorConsent or
         DecisionType.HostGateConsent or
+        DecisionType.ContainerBaseConsent or
+        DecisionType.ContainerLifecycleConsent or
         DecisionType.DirtyWorkspace or
         DecisionType.ProtectedPath or
         DecisionType.NewDependency or

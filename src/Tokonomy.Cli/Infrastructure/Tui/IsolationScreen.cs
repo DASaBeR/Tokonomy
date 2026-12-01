@@ -8,9 +8,10 @@ namespace Tokonomy.Cli.Infrastructure.Tui;
 internal static partial class IsolationScreen
 {
     private const string Sandbox = "windows-sandbox";
+    private const string Container = "container";
     private const string Host = "host-unsafe";
 
-    [GeneratedRegex(@"^(\s*provider:\s*)(windows-sandbox|host-unsafe)(.*)$", RegexOptions.Multiline)]
+    [GeneratedRegex(@"^(\s*provider:\s*)(windows-sandbox|container|host-unsafe)(.*)$", RegexOptions.Multiline)]
     private static partial Regex ProviderLine();
 
     public static bool SandboxInstalled() =>
@@ -43,16 +44,17 @@ internal static partial class IsolationScreen
 
         const string safe = "Windows Sandbox  (safe: tests run in a throwaway VM)";
         const string unsafeHost = "This computer  (less safe: tests run here with your privileges)";
+        const string containerChoice = "Container (Podman/Docker)  (safe: tests run in an isolated container)";
         var pick = console.Prompt(new SelectionPrompt<string>()
             .Title("Choose")
             .HighlightStyle(Theme.Accent)
-            .AddChoices(safe, unsafeHost, "‹ Back"));
+            .AddChoices(safe, unsafeHost, containerChoice, "‹ Back"));
         if (pick == "‹ Back")
         {
             return null;
         }
 
-        var target = pick == safe ? Sandbox : Host;
+        var target = pick == safe ? Sandbox : pick == containerChoice ? Container : Host;
         if (target == current)
         {
             Output.Warn(console, "Already set to that.");

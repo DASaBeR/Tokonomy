@@ -25,7 +25,7 @@ public sealed record SetupOptions
     public string? Worker { get; init; }
     public bool? Acceptance { get; init; }
 
-    /// <summary><c>windows-sandbox</c> or <c>host-unsafe</c>.</summary>
+    /// <summary><c>windows-sandbox</c>, <c>container</c>, or <c>host-unsafe</c>.</summary>
     public string? Isolation { get; init; }
 
     /// <summary><c>restricted</c> (default) or <c>all</c>: may the worker run any shell command?</summary>
@@ -884,9 +884,9 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
     {
         if (options.Isolation is { } given)
         {
-            if (given is not ("windows-sandbox" or "host-unsafe"))
+            if (given is not ("windows-sandbox" or "container" or "host-unsafe"))
             {
-                Output.Error(console, "--isolation must be windows-sandbox or host-unsafe.");
+                Output.Error(console, "--isolation must be windows-sandbox, container, or host-unsafe.");
                 return null;
             }
 

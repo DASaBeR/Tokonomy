@@ -1,11 +1,61 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Tokonomy.Core.Config;
 using Tokonomy.Runtime.Git;
+using Tokonomy.Runtime.Process;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
 namespace Tokonomy.Runtime.Executors;
+
+public static partial class ExecutorVersionProbe
+{
+    public static async Task<string?> DetectAsync(
+        IProcessRunner runner,
+        ExecutorDefinition definition,
+        string workingDirectory,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(runner);
+        ArgumentNullException.ThrowIfNull(definition);
+        if (definition.VersionCmd.Count == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            var outcome = await runner.RunAsync(new ProcessSpec
+            {
+                Args = definition.VersionCmd,
+                WorkingDirectory = workingDirectory,
+                Timeout = TimeSpan.FromSeconds(10),
+            }, ct);
+            if (!outcome.Succeeded)
+            {
+                return null;
+            }
+
+            var text = (outcome.Stdout + outcome.Stderr).Trim();
+            if (text.Length == 0)
+            {
+                return null;
+            }
+
+            return VersionRegex().Match(text) is { Success: true } m
+                ? m.Value
+                : text.Split('\n')[0].Trim();
+        }
+        catch (Exception ex) when (ex is ExecutableNotFoundException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    [GeneratedRegex(@"\d+\.\d+(\.\d+)?([-+][0-9A-Za-z.\-]+)?")]
+    private static partial Regex VersionRegex();
+}
 
 public sealed record ExecutorVerificationEntry(
     string Executor,
@@ -150,10 +200,20 @@ public sealed class ConsentsDocument
 {
     public List<RepoConsentEntry> Executors { get; set; } = [];
     public List<RepoHostGateConsent> HostGates { get; set; } = [];
+    public List<RepoContainerConsent> ContainerBases { get; set; } = [];
+    public List<RepoContainerConsent> ContainerLifecycles { get; set; } = [];
 }
 
 public sealed class RepoHostGateConsent
 {
+    public DateTimeOffset ConsentedAt { get; set; }
+    public string Reason { get; set; } = "";
+}
+
+public sealed class RepoContainerConsent
+{
+    public string Target { get; set; } = "";
+    public string ConfigHash { get; set; } = "";
     public DateTimeOffset ConsentedAt { get; set; }
     public string Reason { get; set; } = "";
 }
@@ -215,6 +275,61 @@ public static class ConsentsStore
             ConsentedAt = DateTimeOffset.UtcNow,
             Reason = reason,
         });
+        Save(configDirectory, doc);
+    }
+
+    public static bool HasHostGateConsent(string configDirectory) => Load(configDirectory).HostGates.Count > 0;
+
+    public static void RecordHostGateConsent(string configDirectory, string reason)
+    {
+        var doc = Load(configDirectory);
+        doc.HostGates.Add(new RepoHostGateConsent
+        {
+            ConsentedAt = DateTimeOffset.UtcNow,
+            Reason = reason,
+        });
+        Save(configDirectory, doc);
+    }
+
+    public static bool HasContainerBaseConsent(string configDirectory, string target, string configHash) =>
+        HasContainerEntry(Load(configDirectory).ContainerBases, target, configHash);
+
+    public static void RecordContainerBaseConsent(string configDirectory, string target, string configHash, string reason)
+    {
+        var doc = Load(configDirectory);
+        UpsertContainerEntry(doc.ContainerBases, target, configHash, reason);
+        Save(configDirectory, doc);
+    }
+
+    public static bool HasContainerLifecycleConsent(string configDirectory, string target, string configHash) =>
+        HasContainerEntry(Load(configDirectory).ContainerLifecycles, target, configHash);
+
+    public static void RecordContainerLifecycleConsent(string configDirectory, string target, string configHash, string reason)
+    {
+        var doc = Load(configDirectory);
+        UpsertContainerEntry(doc.ContainerLifecycles, target, configHash, reason);
+        Save(configDirectory, doc);
+    }
+
+    private static bool HasContainerEntry(List<RepoContainerConsent> entries, string target, string configHash) =>
+        entries.Any(e =>
+            string.Equals(e.Target, target, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(e.ConfigHash, configHash, StringComparison.OrdinalIgnoreCase));
+
+    private static void UpsertContainerEntry(List<RepoContainerConsent> entries, string target, string configHash, string reason)
+    {
+        entries.RemoveAll(e => string.Equals(e.Target, target, StringComparison.OrdinalIgnoreCase));
+        entries.Add(new RepoContainerConsent
+        {
+            Target = target,
+            ConfigHash = configHash,
+            ConsentedAt = DateTimeOffset.UtcNow,
+            Reason = reason,
+        });
+    }
+
+    private static void Save(string configDirectory, ConsentsDocument doc)
+    {
         Directory.CreateDirectory(configDirectory);
         File.WriteAllText(PathFor(configDirectory), Serializer.Serialize(doc));
     }

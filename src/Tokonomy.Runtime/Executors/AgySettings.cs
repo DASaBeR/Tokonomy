@@ -203,7 +203,15 @@ public static partial class AgySettings
         }
 
         var omitted = list.Count - maxEntries;
-        return (list.Take(maxEntries).ToList(), omitted);
+        var prioritized = list
+            .OrderByDescending(r => r.Reason.StartsWith("link to ", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(r => r.DenyRead && SecretPatterns.IsSecretFileName(r.RelativePath, isIgnored: true))
+            .ThenByDescending(r => r.DenyRead)
+            .ThenBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .Take(maxEntries)
+            .OrderBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return (prioritized, omitted);
     }
 
     [GeneratedRegex(@"^(?:read_file|write_file)\((.*)\)$", RegexOptions.Singleline)]
