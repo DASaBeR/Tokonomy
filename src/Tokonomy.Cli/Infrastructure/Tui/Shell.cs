@@ -82,7 +82,7 @@ internal sealed class Shell(IAnsiConsole console, Func<string[], Task<int>> runC
         new("Setup", "choose who plans and who codes", AskSetup),
         new("Accounts", "sign in to Claude, Codex or Antigravity", AskAccount),
         new("Proxy", "route connections through HTTP or SOCKS5", AskProxy),
-        new("Benchmark", "compare strategies on a taskset", AskBench),
+        new("Benchmark", "compare modes and baseline arms on a taskset", AskBench),
         new("Help", "what the words mean", () => { Help(); return Task.FromResult<string[]?>(null); }),
     ];
 
@@ -169,7 +169,7 @@ internal sealed class Shell(IAnsiConsole console, Func<string[], Task<int>> runC
 
     private const string SlashHint = "[grey]Describe a task to build it, or type a command: /build <task>  /plan <task>  /doctor  /report  /run  /setup  /login  /proxy[/]";
 
-    private static readonly string[] Strategies = ["1", "1b", "2", "3", "4", "5"];
+    private static readonly string[] Arms = ["solo", "review", "supervise", "direct", "cheap-alone"];
 
     private static readonly Dictionary<string, string[]> Slash = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -248,7 +248,7 @@ internal sealed class Shell(IAnsiConsole console, Func<string[], Task<int>> runC
         return null;
     }
 
-    /// <summary>Benchmark wizard: taskset, strategies, trials per task and a hard spend cap (required: trials cost real money).</summary>
+    /// <summary>Benchmark wizard: taskset, arms, trials per task and a hard spend cap (required: trials cost real money).</summary>
     private Task<string[]?> AskBench()
     {
         var found = Directory.EnumerateFiles(Directory.GetCurrentDirectory(), "tasks*.y*ml").Select(Path.GetFileName).OfType<string>().ToList();
@@ -277,27 +277,26 @@ internal sealed class Shell(IAnsiConsole console, Func<string[], Task<int>> runC
             return Task.FromResult<string[]?>(null);
         }
 
-        var strategies = console.Prompt(new MultiSelectionPrompt<string>()
-            .Title("[bold]Which strategies to compare?[/] [grey](space to tick, Enter to confirm)[/]")
+        var arms = console.Prompt(new MultiSelectionPrompt<string>()
+            .Title("[bold]Which arms to compare?[/] [grey](space to tick, Enter to confirm)[/]")
             .Required()
             .HighlightStyle(Theme.Accent)
-            .AddChoices(Strategies)
-            .Select("1").Select("1b").Select("2")
+            .AddChoices(Arms)
+            .Select("solo").Select("review").Select("direct")
             .UseConverter(x => x switch
             {
-                "1" => "1   strong model alone, single shot",
-                "1b" => "1b  strong model alone + gates + retry",
-                "2" => "2   cheap model alone, single shot",
-                "3" => "3   strong plans, cheap codes, no gates",
-                "4" => "4   strong plans, cheap codes, gates + takeover",
-                _ => "5   strong plans, cheap codes, gates + adaptive supervision and review",
+                "solo" => "solo         strong plans, strong builds, gates, retry",
+                "review" => "review       strong plans, cheap builds, gates, review comments",
+                "supervise" => "supervise    strong plans, cheap builds, gates, blocking review, extra tests, takeover",
+                "direct" => "direct       strong CLI on raw task, no plan, no gates",
+                _ => "cheap-alone  cheap worker single shot, no plan, no gates",
             }));
         var repeat = console.Prompt(new TextPrompt<int>("[bold]Trials per task[/]:").DefaultValue(1).Validate(n => n is >= 1 and <= 10 ? ValidationResult.Success() : ValidationResult.Error("1 to 10")));
         var cap = console.Prompt(new TextPrompt<decimal>("[bold]Hard spend cap in USD[/] [grey](the run stops there)[/]:").DefaultValue(0.50m)
             .Validate(n => n > 0 ? ValidationResult.Success() : ValidationResult.Error("must be above 0")));
         var dry = console.Confirm("Dry run first (estimate only, no model calls)?", defaultValue: true);
 
-        string[] args = ["bench", file.Trim(), "--strategies", string.Join(',', strategies), "--repeat", repeat.ToString(CultureInfo.InvariantCulture),
+        string[] args = ["bench", file.Trim(), "--arms", string.Join(',', arms), "--repeat", repeat.ToString(CultureInfo.InvariantCulture),
             "--max-usd", cap.ToString(CultureInfo.InvariantCulture)];
         return Task.FromResult<string[]?>(dry ? [.. args, "--dry-run"] : args);
     }
@@ -312,8 +311,8 @@ internal sealed class Shell(IAnsiConsole console, Func<string[], Task<int>> runC
         table.AddRow("[bold]Retry[/]", "a failed unit is tried again, then the strong model takes over");
         table.AddRow("[bold]Ledger[/]", "the record of tokens and cost for every run");
         table.AddRow("[bold]Takeover[/]", "the strong model finishes a unit the cheap one could not");
-        table.AddRow("[bold]Strategy[/]", "how work is split between strong and cheap models");
-        table.AddRow("[bold]Isolation[/]", "gates run inside Windows Sandbox so they cannot touch your machine");
+        table.AddRow("[bold]Mode[/]", "solo, review (default), or supervise — how strong and cheap models share the work");
+        table.AddRow("[bold]Isolation[/]", "gates run inside Windows Sandbox or an isolated container so they cannot touch your machine");
         console.Write(table);
         Output.Warn(console, "Full glossary: docs/glossary.md");
     }

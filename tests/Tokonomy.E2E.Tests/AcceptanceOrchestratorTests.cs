@@ -54,7 +54,7 @@ public sealed class AcceptanceOrchestratorTests : IDisposable
 
     private async Task<RunOutcome> Run(FakeExecutor executor, RecordingProvider provider, int? maxAttempts = null)
     {
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = Strategy.StrongWithGates.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "solo", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, gateProvider: provider);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -78,7 +78,7 @@ public sealed class AcceptanceOrchestratorTests : IDisposable
             WorkerModel = "cheap",
             UseGates = true,
             AllowEscalation = false,
-            MaxAttempts = maxAttempts ?? Strategy.StrongWithGates.MaxAttempts,
+            MaxAttempts = maxAttempts,
         }, null, default);
     }
 

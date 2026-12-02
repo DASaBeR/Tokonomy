@@ -21,13 +21,16 @@ public sealed class BenchSettings : CommonSettings
     [Description("Path to a tasks.yaml taskset.")]
     public string Taskset { get; init; } = "";
 
-    [CommandOption("--strategies <LIST>")]
-    [Description("Comma-separated strategies: direct, 1, 1b, 2, 3, 4, 5. direct = the strong CLI on the raw task, no Tokonomy brief.")]
-    [DefaultValue("1,1b,2")]
-    public string Strategies { get; init; } = "1,1b,2";
+    [CommandOption("--arms <LIST>")]
+    [Description("Comma-separated arms: solo, review, supervise, direct, cheap-alone. direct = strong CLI on raw task; cheap-alone = cheap worker single shot.")]
+    [DefaultValue("solo,review,supervise")]
+    public string Arms { get; init; } = "solo,review,supervise";
+
+    [CommandOption("--strategies <LIST>", IsHidden = true)]
+    public string? LegacyStrategies { get; init; }
 
     [CommandOption("--repeat <N>")]
-    [Description("Trials per task and strategy (model output is non-deterministic).")]
+    [Description("Trials per task and arm (model output is non-deterministic).")]
     [DefaultValue(3)]
     public int Repeat { get; init; } = 3;
 
@@ -48,7 +51,7 @@ public sealed class BenchSettings : CommonSettings
     public decimal? MaxUsd { get; init; }
 
     [CommandOption("--share-plans")]
-    [Description("Paired comparison: strategies that use an architect plan run the same plan per task and repeat (planning cost is charged to each).")]
+    [Description("Paired comparison: arms that use an architect plan run the same plan per task and repeat (planning cost is charged to each).")]
     public bool SharePlans { get; init; }
 
     [CommandOption("--judge")]
@@ -86,12 +89,18 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
 {
     public override async Task<int> ExecuteAsync(CommandContext context, BenchSettings settings, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(settings.LegacyStrategies))
+        {
+            Output.Error(console, "--strategies has been removed; use --arms (solo, review, supervise, direct, cheap-alone).");
+            return ExitCodes.Usage;
+        }
+
         Taskset taskset;
-        List<Strategy> strategies;
+        List<BenchArm> arms;
         try
         {
             taskset = Taskset.Load(settings.Taskset);
-            strategies = settings.Strategies.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(Strategy.Parse).ToList();
+            arms = settings.Arms.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(BenchArm.Parse).ToList();
         }
         catch (Exception ex) when (ex is InvalidDataException or FileNotFoundException or DirectoryNotFoundException or ArgumentException)
         {
@@ -136,7 +145,7 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
             models.Architect = settings.Strong;
         }
 
-        if (string.IsNullOrWhiteSpace(models.Architect) || (strategies.Any(s => !s.WorkerIsStrong) && string.IsNullOrWhiteSpace(models.Worker)))
+        if (string.IsNullOrWhiteSpace(models.Architect) || (arms.Any(a => !a.WorkerIsStrong) && string.IsNullOrWhiteSpace(models.Worker)))
         {
             Output.Error(console, $"Set models.architect and models.worker in {Path.Combine(config.ConfigDirectory, TokonomyConfig.PolicyFile)}.");
             return ExitCodes.ConfigError;
@@ -152,12 +161,12 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
         var architectMetered = config.Policy.ArchitectProvider.Kind != ArchitectProviderConfig.ClaudeCliKind;
         var strongExecutor = config.Executors.Executors[config.Policy.Executors.For(strongModelDoesTheWork: true)];
         var cheapExecutor = config.Executors.Executors[config.Policy.Executors.Default];
-        if (strategies.Any(s => (s.WorkerIsStrong && NeedsPrice(strongExecutor)) || (s.UsesArchitectPlan && architectMetered)))
+        if (arms.Any(a => (a.WorkerIsStrong && NeedsPrice(strongExecutor)) || (a.UsesArchitectPlan && architectMetered)))
         {
             used.Add(models.Architect);
         }
 
-        if (strategies.Any(s => !s.WorkerIsStrong) && NeedsPrice(cheapExecutor))
+        if (arms.Any(a => !a.WorkerIsStrong) && NeedsPrice(cheapExecutor))
         {
             used.Add(models.Worker);
         }
@@ -185,14 +194,14 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
         }
 
         var tasks = taskset.Tasks.Where(t => settings.Tasks is null || settings.Tasks.Contains(t.Id)).ToList();
-        var trials = Math.Min(tasks.Count * strategies.Count * settings.Repeat, settings.MaxTrials ?? int.MaxValue);
+        var trials = Math.Min(tasks.Count * arms.Count * settings.Repeat, settings.MaxTrials ?? int.MaxValue);
         var ceiling = trials * config.Policy.Budget.MaxUsdPerTask;
         if (settings.MaxUsd is { } totalCap)
         {
             ceiling = Math.Min(ceiling, totalCap);
         }
 
-        console.MarkupLine($"{tasks.Count} task(s) × {strategies.Count} strategies × {settings.Repeat} repeat(s) = [bold]{trials}[/] trials");
+        console.MarkupLine($"{tasks.Count} task(s) × {arms.Count} arm(s) × {settings.Repeat} repeat(s) = [bold]{trials}[/] trials");
         var totalCapText = settings.MaxUsd is { } c ? ", --max-usd $" + c.ToString("0.00", CultureInfo.InvariantCulture) + " in total" : "";
         console.MarkupLine(string.Create(CultureInfo.InvariantCulture,
             $"Budget ceiling: ${ceiling:0.00} (max_usd_per_task ${config.Policy.Budget.MaxUsdPerTask:0.00} per trial{totalCapText})"));
@@ -203,16 +212,16 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
                 console.MarkupLine($"  judge {Markup.Escape(j.Name)}: {j.Provider} / {Markup.Escape(j.Model)}");
             }
 
-            foreach (var s in strategies)
+            foreach (var a in arms)
             {
-                console.MarkupLine($"  {s.Id}: {Markup.Escape(s.Description)}");
+                console.MarkupLine($"  {a.Id}: {Markup.Escape(a.Description)}");
             }
 
             return ExitCodes.Ok;
         }
 
         var key = services.GetEnvironmentVariable(config.Policy.Provider.ApiKeyEnv);
-        IProvider? provider = strategies.Any(s => s.UsesArchitectPlan) ? services.ProviderFactory(config, prices) : null;
+        IProvider? provider = arms.Any(a => a.UsesArchitectPlan) ? services.ProviderFactory(config, prices) : null;
 
         using var ledger = new SqliteLedger(config.LedgerPath);
         List<BenchJudge> judges;
@@ -229,7 +238,7 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
         var bench = new BenchRunner(runner, ledger, new Supervisor(), provider, services.ExecutorFactory, judges: judges);
         var benchId = await bench.RunAsync(taskset, config, new BenchOptions
         {
-            Strategies = strategies,
+            Arms = arms,
             Repeat = settings.Repeat,
             TaskFilter = settings.Tasks,
             MaxUsd = settings.MaxUsd,
@@ -245,7 +254,7 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
         }, prices, key, new ConsoleBenchObserver(console), cancellationToken);
 
         var results = ledger.ListBenchResults(benchId);
-        var markdown = BenchReport.Markdown(benchId, results, strategies.Select(s => s.Id).ToList());
+        var markdown = BenchReport.Markdown(benchId, results, arms.Select(a => a.Id).ToList());
         var reportPath = Path.Combine(config.ConfigDirectory, "runs", benchId + ".md");
         Directory.CreateDirectory(Path.GetDirectoryName(reportPath)!);
         await File.WriteAllTextAsync(reportPath, markdown, cancellationToken);
@@ -317,8 +326,8 @@ public sealed partial class BenchCommand
 
 internal sealed class ConsoleBenchObserver(IAnsiConsole console) : IBenchObserver
 {
-    public void TrialStarted(BenchTask task, Strategy strategy, int repeat, int index, int total) =>
-        console.MarkupLine($"[grey][[{index}/{total}]][/] {Markup.Escape(task.Id)}  strategy {strategy.Id}  repeat {repeat}");
+    public void TrialStarted(BenchTask task, BenchArm arm, int repeat, int index, int total) =>
+        console.MarkupLine($"[grey][[{index}/{total}]][/] {Markup.Escape(task.Id)}  arm {arm.Id}  repeat {repeat}");
 
     public void Stopped(string reason, int skippedTrials) =>
         console.MarkupLine($"[yellow]Stopped: {Markup.Escape(reason)}; {skippedTrials} trial(s) not run.[/]");

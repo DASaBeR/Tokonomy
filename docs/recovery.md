@@ -11,8 +11,8 @@
 # Crash recovery: `tokonomy run --resume`
 
 A run can be interrupted at any point: the machine reboots, the terminal closes, Ctrl+C, a provider call hangs past
-its limit. `tokonomy run --resume <run-id>` continues it on its own branch. It works for every strategy (4 and 5
-included) and never redoes, re-bills or re-applies work that already finished.
+its limit. `tokonomy run --resume <run-id>` continues it on its own branch. It works for every mode (`solo`, `review`,
+and `supervise`) and never redoes, re-bills or re-applies work that already finished.
 
 ```sh
 tokonomy report                  # find the run id (status RUNNING or ERROR)

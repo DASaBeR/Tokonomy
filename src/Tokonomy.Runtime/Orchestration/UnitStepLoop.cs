@@ -172,7 +172,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
                 orchestrator.RecordWorkerUsageForMode(request.RunId, unit.Id, run, ctx.Budget, request.Prices,
                     usesStrongWorker ? CallPurposes.BugFix : null, isBugFixUnit);
 
-                (run, _) = await RunOrchestrator.InspectAttemptForModeAsync(ctx.Watch, run, artifacts, brief.Label, null, ct);
+                run = await RunOrchestrator.InspectAttemptForModeAsync(ctx.Watch, run, artifacts, brief.Label, ct);
                 var violated = run.Fault is { Kind: WorkerFaultKind.WorkspaceViolation };
 
                 var diff = await workspace.DiffAsync(unitStart, ct);
@@ -699,7 +699,7 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
             }
         }
 
-        var humanStep = await orchestrator.TryResumeAnsweredHumanDecisionForModeAsync(
+        var humanStep = await RunOrchestrator.TryResumeAnsweredHumanDecisionForModeAsync(
             ctx, unit, state, track, unitStart, approvedProtectedPaths, isBugFixUnit, ct);
         if (humanStep is null)
         {

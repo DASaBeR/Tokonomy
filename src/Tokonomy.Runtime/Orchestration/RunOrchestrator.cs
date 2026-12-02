@@ -34,7 +34,7 @@ public sealed record RunRequest
     /// <summary>Model for takeovers. Defaults to <c>models.architect</c>.</summary>
     public string? ArchitectModel { get; init; }
 
-    /// <summary>Selected execution mode (<c>solo</c>, <c>review</c>, <c>supervise</c>). Null runs the legacy strategy path until P7.</summary>
+    /// <summary>Selected execution mode (<c>solo</c>, <c>review</c>, <c>supervise</c>). Null is used only by bench baseline arms (<c>direct</c>, <c>cheap-alone</c>) and non-mode tests.</summary>
     public ExecutionMode? Mode { get; init; }
 
     /// <summary>Override for <c>extra_tests</c> in <c>supervise</c> mode.</summary>
@@ -52,22 +52,16 @@ public sealed record RunRequest
     /// <summary>Definition paired with <see cref="StrongExecutorName"/> when it differs from <see cref="Executor"/>.</summary>
     public ExecutorDefinition? StrongExecutor { get; init; }
 
-    /// <summary>Gates in the loop (strategies 1b, 4). Without gates every finished attempt with changes is accepted.</summary>
+    /// <summary>Gates in the loop. Without gates every finished attempt with changes is accepted.</summary>
     public bool UseGates { get; init; } = true;
 
-    /// <summary>Architect escalation available (strategy 4): gate failures, no changes and timeouts trigger a takeover.</summary>
+    /// <summary>Architect escalation available: gate failures, no changes and timeouts trigger a takeover.</summary>
     public bool AllowEscalation { get; init; } = true;
-
-    /// <summary>
-    /// Strategy 5: the architect supervises (worker reports, L1-L3 interventions, plan revisions, lessons, decomposition,
-    /// recovery) and reviews units by risk. Requires <see cref="AllowEscalation"/> and gates.
-    /// </summary>
-    public bool AdaptiveSupervision { get; init; }
 
     /// <summary>Send the unit's spec as the prompt and write no brief file (the <c>direct</c> benchmark baseline).</summary>
     public bool RawPrompt { get; init; }
 
-    /// <summary>Cap on attempts per unit regardless of policy (1 for single-shot strategies).</summary>
+    /// <summary>Cap on attempts per unit regardless of policy (1 for single-shot baseline arms).</summary>
     public int? MaxAttempts { get; init; }
 
     public PriceTable Prices { get; init; } = PriceTable.Empty;
@@ -163,12 +157,6 @@ public interface IRunObserver
     /// <summary>One model call was billed. <paramref name="totalUsd"/> is the run's spend so far (including earlier planning cost).</summary>
     void Usage(LlmRole role, string model, long inputTokens, long outputTokens, decimal usd, decimal totalUsd) { }
 
-    /// <summary>The worker wrote a structured report (adaptive supervision).</summary>
-    void WorkerReported(WorkUnit unit, WorkerReport report) { }
-
-    /// <summary>The architect is called to supervise a unit.</summary>
-    void SupervisionStarted(WorkUnit unit, SupervisionRequest request) { }
-
     /// <summary>An intervention finished: what the architect found, what it changed, and how it ended.</summary>
     void InterventionFinished(WorkUnit unit, InterventionRecord intervention) { }
 
@@ -185,8 +173,9 @@ public interface IRunObserver
 }
 
 /// <summary>
-/// PLAN is done by the caller. This runs PREPARE → (EXECUTE → GATE → DECIDE)* per unit → LEDGER. The units come from a
-/// <see cref="PlanManager"/>: with adaptive supervision (strategy 5) the plan can change while the run executes it.
+/// PLAN is done by the caller. This runs PREPARE → (EXECUTE → GATE → DECIDE)* per unit → LEDGER using
+/// <see cref="UnitStepLoop"/> for the three modes (<c>solo</c>, <c>review</c>, <c>supervise</c>), or the minimal
+/// single-unit loop for bench baseline arms (<c>direct</c>, <c>cheap-alone</c>).
 /// </summary>
 public sealed partial class RunOrchestrator(
     IProcessRunner runner,
@@ -850,10 +839,8 @@ public sealed partial class RunOrchestrator(
     }
 
     /// <summary>
-    /// Runs one unit to a verdict. The classic loop (worker → gates → supervisor → retry / takeover / fail) is unchanged
-    /// for strategies 1-4. With adaptive supervision the unit is re-read from the plan on every attempt (it may have been
-    /// revised), the worker's report is read, the architect is called on deterministic triggers, oversized units are
-    /// split, a failed takeover can hand the unit back to the worker, and accepted units are reviewed by risk.
+    /// Runs one unit for non-mode runs (bench baseline arms <c>direct</c> and <c>cheap-alone</c>, and legacy-free tests).
+    /// Mode runs (<c>solo</c>, <c>review</c>, <c>supervise</c>) go through <see cref="UnitStepLoop"/>.
     /// </summary>
     private async Task<UnitOutcome> RunUnitAsync(RunContext ctx, string unitId, CancellationToken ct)
     {
@@ -863,7 +850,6 @@ public sealed partial class RunOrchestrator(
         var workspace = ctx.Workspace;
         var unit = ctx.Plan.Unit(unitId);
         var state = new UnitState { Unit = unit };
-        var adaptive = ctx.Adaptive && architect is not null;
         if (ctx.Gates.Acceptance is { } acceptanceFiles && acceptanceFiles.Add(unit).Count > 0)
         {
             // The architect's tests for this unit go in as their own commit, so they are never part of the worker's diff.
@@ -884,15 +870,11 @@ public sealed partial class RunOrchestrator(
         var approvedProtectedPaths = new HashSet<string>(StringComparer.Ordinal);
         var allowDeps = false;
 
-        // A resumed unit keeps its history: attempt numbers continue, and takeover and intervention caps still hold.
-        // Its retry window starts fresh, because the interrupted attempt was never judged.
         if (ctx.History.TryGetValue(unitId, out var history))
         {
             state.Attempts = history.Attempts;
             state.RetryWindowStart = history.Attempts;
             state.Takeovers = history.Takeovers;
-            track.Interventions = history.Interventions;
-            track.InstructionCorrectionUsed = history.InstructionCorrectionUsed;
         }
 
         var shellStep = await EnsureShellApprovalsAsync(ctx, unit, unitStart, ct);
@@ -935,7 +917,6 @@ public sealed partial class RunOrchestrator(
         {
         while (true)
         {
-            // The worker always gets the latest approved revision of its unit, never a stale copy.
             unit = ctx.Plan.Unit(unitId);
             state.Attempts++;
 
@@ -969,13 +950,10 @@ public sealed partial class RunOrchestrator(
                 Handoffs = ctx.Handoffs,
                 Acceptance = ctx.Gates.Acceptance is { Count: > 0 } ? (ctx.Gates.Acceptance.Paths, string.Join(' ', policy.Acceptance.Cmd)) : null,
                 Revision = ctx.Plan.Revision,
-                Lessons = adaptive ? ctx.Plan.LessonsFor(unitId) : [],
-                RequestReport = adaptive && policy.Supervision.WorkerReports,
             });
             artifacts.WriteLog($"{brief.Label}.brief.md", brief.Body);
 
             await ctx.Watch.BeforeAttemptAsync(ct);
-            var reportExisted = File.Exists(Path.Combine(workspace.Path, WorkerReports.FileName));
             ctx.Observer.AttemptStarted(unit, state.Attempts);
             var run = await ctx.Executor.RunAsync(brief, workspace.Path, request.WorkerModel,
                 TimeSpan.FromSeconds(policy.Escalation.WorkerTimeoutSeconds), linked.Token);
@@ -983,24 +961,8 @@ public sealed partial class RunOrchestrator(
 
             // Before git looks at the worktree (staging a junction is how a link would get into the diff): links,
             // the .git pointer and, for executors that report their commands, files hidden in ignored paths.
-            WorkerReport? report;
-            (run, report) = await InspectAttemptAsync(ctx.Watch, run, artifacts, brief.Label,
-                adaptive && policy.Supervision.WorkerReports && !reportExisted ? workspace.Path : null, ct);
+            run = await InspectAttemptAsync(ctx.Watch, run, artifacts, brief.Label, ct);
             var violated = run.Fault is { Kind: WorkerFaultKind.WorkspaceViolation };
-            if (report is not null)
-            {
-                ledger.RecordEvent(request.RunId, _clock.UtcNow, "worker_report", System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    unit = unit.Id,
-                    attempt = state.Attempts,
-                    status = report.Status.ToString(),
-                    reason = report.Reason,
-                    decision_required = report.DecisionRequired,
-                    needs_architect = report.NeedsArchitect,
-                    problems = report.Problems.Count,
-                }));
-                ctx.Observer.WorkerReported(unit, report);
-            }
 
             var diff = await workspace.DiffAsync(unitStart, ct);
             state.ChangedPaths = diff.ChangedPaths;
@@ -1025,8 +987,7 @@ public sealed partial class RunOrchestrator(
 
                 try
                 {
-                    (gateResults, gateLogs) = await RunGatesAsync(request, brief.Label, workspace.Path, diff, ctx.Gates, ctx.Baseline, ctx.Locks, linked.Token,
-                        adaptive ? ctx.Plan.LessonsFor(unitId) : []);
+                    (gateResults, gateLogs) = await RunGatesAsync(request, brief.Label, workspace.Path, diff, ctx.Gates, ctx.Baseline, ctx.Locks, linked.Token);
                 }
                 catch (GateSecurityException ex)
                 {
@@ -1055,33 +1016,10 @@ public sealed partial class RunOrchestrator(
             var decision = rawDecision;
             var humanGate = rawDecision.Kind == DecisionKind.Takeover &&
                             rawDecision.Trigger is TakeoverTrigger.ProtectedPath or TakeoverTrigger.NewDependency;
-            var signature = FailureSignature.Of(gateResults);
-            var repeated = signature is not null && signature == track.LastFailure;
-            track.LastFailure = signature;
-            var deviation = adaptive ? PlanDeviation.Detect(unit, diff.ChangedPaths, ctx.AcceptanceDir) : PlanDeviation.None;
 
-            // Adaptive: what the architect should look at, decided by deterministic rules (never for wrong-model or
-            // workspace-violation failures, never for decisions a human owns, bounded per unit and per run).
-            SupervisionRequest? call = null;
-            if (adaptive && !ctx.Budget.Exhausted)
-            {
-                call = InterventionPolicy.Evaluate(new SupervisionContext
-                {
-                    Decision = decision,
-                    Report = report,
-                    AvoidTouched = deviation.AvoidTouched,
-                    RepeatedFailure = repeated,
-                    UnitInterventions = track.Interventions,
-                    RunInterventions = ctx.RunInterventions,
-                    Takeovers = state.Takeovers,
-                    InstructionCorrectionUsed = track.InstructionCorrectionUsed,
-                }, policy.Supervision, policy.Escalation);
-            }
-
-            var splitting = adaptive && decision.Kind == DecisionKind.Split && CanDecompose(ctx, unit);
-            var takeover = call is null && !splitting && decision.CanTakeOver && request.AllowEscalation && architect is not null &&
+            var takeover = decision.CanTakeOver && request.AllowEscalation && architect is not null &&
                            state.Takeovers < policy.Escalation.MaxTakeoversPerUnit;
-            if (!humanGate && !takeover && call is null && !splitting)
+            if (!humanGate && !takeover)
             {
                 decision = Constrain(decision, request, state, maxAttempts, architect is not null);
             }
@@ -1115,8 +1053,6 @@ public sealed partial class RunOrchestrator(
                 fault = run.Fault is null ? null : new { kind = run.Fault.Kind.ToString(), run.Fault.Detail },
                 reported_model = run.ReportedModel,
                 audit = run.Audit,
-                report = report is null ? null : new { status = report.Status.ToString(), report.Reason, report.Description, report.DecisionRequired },
-                deviation = deviation.Any ? deviation.Describe().ToList() : null,
                 diff_lines = diff.TotalLines,
                 changed = diff.ChangedPaths,
                 gates = gateResults.Select(g => new { g.Gate, g.Status, g.NewFailures }),
@@ -1145,9 +1081,9 @@ public sealed partial class RunOrchestrator(
                         }
 
                         decision = EvaluateSupervisor();
-                        takeover = call is null && !splitting && decision.CanTakeOver && request.AllowEscalation && architect is not null &&
+                        takeover = decision.CanTakeOver && request.AllowEscalation && architect is not null &&
                                    state.Takeovers < policy.Escalation.MaxTakeoversPerUnit;
-                        if (!takeover && call is null && !splitting)
+                        if (!takeover)
                         {
                             decision = Constrain(decision, request, state, maxAttempts, architect is not null);
                         }
@@ -1156,73 +1092,9 @@ public sealed partial class RunOrchestrator(
                 }
             }
 
-            if (splitting)
-            {
-                if (await DecomposeAsync(ctx, unit, decision, diff, gateResults, unitStart, ct) is { } splitNote)
-                {
-                    await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
-                    ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
-                    return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, splitNote) { Interventions = track.Interventions };
-                }
-
-                decision = Constrain(decision, request, state, maxAttempts, architect is not null);
-            }
-
-            if (call is not null)
-            {
-                var step = await SuperviseAsync(ctx, unitId, state, track, call, decision, report, diff, gateResults, deviation, unitStart, [], ct);
-                switch (step.Kind)
-                {
-                    case StepKind.Resume:
-                        feedback = step.Feedback;
-                        state.RetryWindowStart = state.Attempts;
-                        track.LastFailure = null;
-                        await ctx.Watch.AcceptCurrentHashesAsync(ct);
-                        continue;
-                    case StepKind.Accepted:
-                        return await DoneAsync(UnitOutcome.Accepted, step.Note);
-                    case StepKind.Replaced:
-                        await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
-                        ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
-                        return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, step.Note) { Interventions = track.Interventions };
-                    case StepKind.Human:
-                    {
-                        var loopStep = await HandleHumanDecisionInLoopAsync(ctx, unit, DecisionType.HumanReview, step.Note, diff, unitStart, approvedProtectedPaths, ct);
-                        switch (loopStep.Action)
-                        {
-                            case DecisionLoopAction.Paused:
-                                return await DoneAsync(UnitOutcome.AwaitingDecision, loopStep.Note);
-                            case DecisionLoopAction.Retry:
-                                feedback = loopStep.Feedback;
-                                state.RetryWindowStart = state.Attempts;
-                                track.LastFailure = null;
-                                await ctx.Watch.AcceptCurrentHashesAsync(ct);
-                                continue;
-                            case DecisionLoopAction.Approved:
-                                break;
-                            default:
-                                return await DoneAsync(UnitOutcome.Failed, loopStep.Note);
-                        }
-
-                        break;
-                    }
-                    case StepKind.Failed:
-                        await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                        return await DoneAsync(UnitOutcome.Failed, step.Note);
-                }
-
-                // Proceed: no action (or no usable decision): the deterministic decision stands, with the classic
-                // takeover as the floor so adaptive supervision never rescues less than strategy 4.
-                takeover = decision.CanTakeOver && state.Takeovers < policy.Escalation.MaxTakeoversPerUnit;
-                if (!takeover)
-                {
-                    decision = Constrain(decision, request, state, maxAttempts, architectAvailable: true);
-                }
-            }
-
             if (takeover)
             {
-                var result = await TakeOverAsync(ctx, unit, unitStart, state, decision, diff, gateResults, ct, adaptive ? track : null);
+                var result = await TakeOverAsync(ctx, unit, unitStart, state, decision, diff, gateResults, ct);
                 ctx.Observer.TakeoverFinished(unit, result.Success, result.Note);
                 if (result.Success)
                 {
@@ -1230,70 +1102,12 @@ public sealed partial class RunOrchestrator(
                 }
 
                 await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                if (adaptive && policy.Supervision.ResumeAfterFailedTakeover && state.AttemptsInWindow < maxAttempts &&
-                    track.Interventions < policy.Supervision.MaxInterventionsPerUnit && ctx.RunInterventions < policy.Supervision.MaxInterventionsPerRun)
-                {
-                    // Recovery: the unit restarts from its verified start; the worker resumes with the architect's findings.
-                    RecordRecovery(ctx, unit, decision, result.Note);
-                    track.Interventions++;
-                    ctx.RunInterventions++;
-                    feedback = $"The architect tried to finish this unit and its fix did not pass: {result.Note}\nThe unit was reset to its start. {decision.Reason}";
-                    state.RetryWindowStart = state.Attempts;
-                    track.LastFailure = null;
-                    await ctx.Watch.AcceptCurrentHashesAsync(ct);
-                    continue;
-                }
-
                 return await DoneAsync(UnitOutcome.Failed, $"{decision.Reason}; takeover failed: {result.Note}");
             }
 
             switch (decision.Kind)
             {
                 case DecisionKind.Accept:
-                    if (adaptive)
-                    {
-                        var verdict = await ReviewAsync(ctx, unit, state, track, report, diff, gateResults, deviation, unitStart, ct);
-                        switch (verdict.Kind)
-                        {
-                            case StepKind.Resume:
-                                feedback = verdict.Feedback;
-                                state.RetryWindowStart = state.Attempts;
-                                track.LastFailure = null;
-                                await ctx.Watch.AcceptCurrentHashesAsync(ct);
-                                continue;
-                            case StepKind.Accepted:
-                                // Accepted by an architect correction the review escalated to (already committed).
-                                return await DoneAsync(UnitOutcome.Accepted, verdict.Note);
-                            case StepKind.Replaced:
-                                await ctx.Watch.AcceptCurrentHashesAsync(CancellationToken.None);
-                                ledger.UpsertUnit(request.RunId, unit.Id, unit.Title, "split", state.Attempts, state.Takeovers);
-                                return new UnitOutcome(unit.Id, UnitOutcome.Split, state.Attempts, verdict.Note) { Interventions = track.Interventions };
-                            case StepKind.Human:
-                            {
-                                var loopStep = await HandleHumanDecisionInLoopAsync(ctx, unit, DecisionType.HumanReview, verdict.Note, diff, unitStart, approvedProtectedPaths, ct);
-                                switch (loopStep.Action)
-                                {
-                                    case DecisionLoopAction.Paused:
-                                        return await DoneAsync(UnitOutcome.AwaitingDecision, loopStep.Note);
-                                    case DecisionLoopAction.Retry:
-                                        feedback = loopStep.Feedback;
-                                        state.RetryWindowStart = state.Attempts;
-                                        track.LastFailure = null;
-                                        await ctx.Watch.AcceptCurrentHashesAsync(ct);
-                                        continue;
-                                    case DecisionLoopAction.Approved:
-                                        await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
-                                        return await DoneAsync(UnitOutcome.Accepted, loopStep.Note);
-                                    default:
-                                        return await DoneAsync(UnitOutcome.Failed, loopStep.Note);
-                                }
-                            }
-                            case StepKind.Failed:
-                                await workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                                return await DoneAsync(UnitOutcome.Failed, verdict.Note);
-                        }
-                    }
-
                     await workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);
                     return await DoneAsync(UnitOutcome.Accepted, decision.Reason);
 
@@ -1326,19 +1140,16 @@ public sealed partial class RunOrchestrator(
     }
 
     /// <summary>
-    /// Applies the workspace checks to a finished attempt and turns findings into a fault. With <paramref name="reportRoot"/>
-    /// set, the worker's report file is read (never through a link) and removed, so it is never part of the diff.
+    /// Applies the workspace checks to a finished attempt and turns findings into a fault.
     /// </summary>
-    private static async Task<(RunResult Run, WorkerReport? Report)> InspectAttemptAsync(
-        WorkspaceWatch watch, RunResult run, RunArtifacts artifacts, string label, string? reportRoot, CancellationToken ct)
+    private static async Task<RunResult> InspectAttemptAsync(
+        WorkspaceWatch watch, RunResult run, RunArtifacts artifacts, string label, CancellationToken ct)
     {
         if (watch.CheckLinks("after the worker ran") is { } violation)
         {
             artifacts.Append("violation", new { attempt = label, detail = violation });
-            return (run with { Fault = new WorkerFault(WorkerFaultKind.WorkspaceViolation, violation) }, null);
+            return run with { Fault = new WorkerFault(WorkerFaultKind.WorkspaceViolation, violation) };
         }
-
-        var report = reportRoot is null ? null : ReadWorkerReport(reportRoot, artifacts, label);
 
         // Only executors that report every shell command (an audit) can be judged here: with no commands run, anything
         // new in ignored paths was written by the worker's file tools on purpose. Others may legitimately create build
@@ -1346,63 +1157,16 @@ public sealed partial class RunOrchestrator(
         if (run.Audit is { Commands.Count: 0 } && await watch.CheckIgnoredAsync(ct) is { } hidden)
         {
             artifacts.Append("hidden_files", new { attempt = label, detail = hidden });
-            return (run.Fault is null ? run with { Fault = new WorkerFault(WorkerFaultKind.PermissionDenied, hidden) } : run, report);
+            return run.Fault is null ? run with { Fault = new WorkerFault(WorkerFaultKind.PermissionDenied, hidden) } : run;
         }
 
-        return (run, report);
+        return run;
     }
 
-    private static WorkerReport? ReadWorkerReport(string root, RunArtifacts artifacts, string label)
-    {
-        string? text;
-        try
-        {
-            text = WorktreeGuard.ReadAllText(root, WorkerReports.FileName, WorkerReports.MaxBytes);
-            if (File.Exists(Path.Combine(root, WorkerReports.FileName)) || WorktreeGuard.IsLink(Path.Combine(root, WorkerReports.FileName)))
-            {
-                WorktreeGuard.DeleteFile(root, WorkerReports.FileName);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or WorktreeEscapeException)
-        {
-            artifacts.Append("worker_report", new { attempt = label, error = ex.Message });
-            return null;
-        }
-
-        if (text is null)
-        {
-            return null;
-        }
-
-        artifacts.WriteLog($"{label}.report.json", text);
-        var report = WorkerReports.Parse(text, path =>
-        {
-            try
-            {
-                var full = WorktreeGuard.ResolveInside(root, path);
-                return File.Exists(full) || Directory.Exists(full);
-            }
-            catch (WorktreeEscapeException)
-            {
-                return false;
-            }
-        });
-        artifacts.Append("worker_report", new
-        {
-            attempt = label,
-            status = report?.Status.ToString(),
-            report?.Reason,
-            report?.DecisionRequired,
-            problems = report?.Problems,
-            unreadable = report is null,
-        });
-        return report;
-    }
-
-    /// <summary>Runs every command gate, then the locked-region check once an earlier takeover created locks, then the lessons check.</summary>
+    /// <summary>Runs every command gate, then the locked-region check once an earlier takeover created locks.</summary>
     private static async Task<(List<GateResult> Results, List<string?> Logs)> RunGatesAsync(
         RunRequest request, string label, string workdir, UnitDiff diff, GateSession gates,
-        Dictionary<string, GateRun> baseline, List<LockedRegion> locks, CancellationToken ct, IReadOnlyList<Lesson>? lessons = null)
+        Dictionary<string, GateRun> baseline, List<LockedRegion> locks, CancellationToken ct)
     {
         var results = new List<GateResult>();
         var logs = new List<string?>();
@@ -1423,19 +1187,6 @@ public sealed partial class RunOrchestrator(
             logs.Add(null);
         }
 
-        // A corrected mistake made again: lessons with a forbidden pattern are checked against the lines this unit adds.
-        if (request.UseGates && lessons is { Count: > 0 } && lessons.Any(l => l.ForbiddenPattern is not null))
-        {
-            var violations = LessonCheck.Violations(lessons, diff.Patch);
-            results.Add(new GateResult
-            {
-                Gate = LessonCheck.GateName,
-                Status = violations.Count == 0 ? GateStatus.Passed : GateStatus.Failed,
-                Output = violations.Count == 0 ? "" : "A mistake the architect already corrected was made again:\n" + string.Join('\n', violations),
-            });
-            logs.Add(null);
-        }
-
         return (results, logs);
     }
 
@@ -1446,8 +1197,7 @@ public sealed partial class RunOrchestrator(
     /// suite re-runs, and on success the edit is locked, a handoff is written and the unit is committed.
     /// </summary>
     private async Task<TakeoverResult> TakeOverAsync(
-        RunContext ctx, WorkUnit unit, string unitStart, UnitState state, Decision decision, UnitDiff diff, List<GateResult> gateResults, CancellationToken ct,
-        UnitTrack? track = null)
+        RunContext ctx, WorkUnit unit, string unitStart, UnitState state, Decision decision, UnitDiff diff, List<GateResult> gateResults, CancellationToken ct)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var request = ctx.Request;
@@ -1508,25 +1258,13 @@ public sealed partial class RunOrchestrator(
         }
 
         var summary = reply.Summary ?? "the architect corrected this unit";
-        if (ctx.Adaptive && track is not null)
-        {
-            // Strategy 5: the classic takeover is architect-written too, so risky ones get the same independent review.
-            var after = await ctx.Workspace.DiffAsync(unitStart, ct);
-            var reviewed = await ReviewAsync(ctx, unit, state, track, null, after, verified.Gates,
-                PlanDeviation.Detect(unit, after.ChangedPaths, ctx.AcceptanceDir), unitStart, ct, architectChange: true);
-            if (reviewed.Kind != StepKind.Proceed)
-            {
-                return new TakeoverResult(false, $"the takeover passed the gates but the independent review did not accept it: {reviewed.Note}{reviewed.Feedback}");
-            }
-        }
-
         await CommitArchitectEditAsync(ctx, unit, applied.Files, summary, reply.Why ?? decision.Reason, LocksOf(reply.Edits), "[architect takeover]", ct);
         return new TakeoverResult(true, summary);
     }
 
     /// <summary>
     /// Re-runs every gate on an architect edit that applied cleanly and records the result as an architect attempt.
-    /// <paramref name="kind"/> is <c>takeover</c> (L3) or <c>correction</c> (L2); reasons start with it.
+    /// <paramref name="kind"/> is <c>takeover</c> or <c>escalation</c>; reasons start with it.
     /// </summary>
     private async Task<(bool Ok, string Note, List<GateResult> Gates)> VerifyArchitectEditAsync(
         RunContext ctx, WorkUnit unit, string unitStart, UnitState state, string model, IReadOnlyList<EditBlock> edits, ApplyResult applied,
@@ -1544,8 +1282,7 @@ public sealed partial class RunOrchestrator(
         List<string?> afterLogs;
         try
         {
-            (after, afterLogs) = await RunGatesAsync(request, $"{unit.Id}-{kind}", ctx.Workspace.Path, newDiff, ctx.Gates, ctx.Baseline, ctx.Locks, ct,
-                ctx.Adaptive ? ctx.Plan.LessonsFor(unit.Id) : null);
+            (after, afterLogs) = await RunGatesAsync(request, $"{unit.Id}-{kind}", ctx.Workspace.Path, newDiff, ctx.Gates, ctx.Baseline, ctx.Locks, ct);
         }
         catch (GateSecurityException ex)
         {
@@ -1762,28 +1499,26 @@ public sealed partial class RunOrchestrator(
         NotifyUsage(LlmRole.Architect, response.Model, response.InputTokens, response.OutputTokens, usd, budget);
     }
 
-    /// <summary>Applies strategy limits on top of the supervisor's policy decision, for escalations that are not taken.</summary>
+    /// <summary>Applies mode/arm limits on top of the supervisor's policy decision, for escalations that are not taken.</summary>
     internal static Decision Constrain(Decision decision, RunRequest request, UnitState state, int maxAttempts, bool architectAvailable)
     {
-        // The size limit belongs to supervision. A strategy that runs without gates is single shot by design and is judged
-        // by the hidden acceptance check alone, so a big diff must not discard its work.
+        // The size limit belongs to supervision. A baseline arm that runs without gates is single shot by design and is
+        // judged by the hidden acceptance check alone, so a big diff must not discard its work.
         if (decision.Kind == DecisionKind.Split && !request.UseGates)
         {
-            return new Decision(DecisionKind.Accept, $"{decision.Reason}; size limit not applied in a strategy without gates");
+            return new Decision(DecisionKind.Accept, $"{decision.Reason}; size limit not applied without gates");
         }
 
         if (decision.Kind is DecisionKind.Takeover or DecisionKind.Split)
         {
             if (!request.AllowEscalation)
             {
-                return new Decision(DecisionKind.Fail, $"{decision.Reason}; no architect escalation in this strategy");
+                return new Decision(DecisionKind.Fail, $"{decision.Reason}; no architect escalation in this mode");
             }
 
             if (decision.Kind == DecisionKind.Split)
             {
-                return new Decision(DecisionKind.Fail, request.AdaptiveSupervision
-                    ? $"{decision.Reason}; the unit could not be split (split limit reached, already a split part, or no usable split)"
-                    : $"{decision.Reason}; splitting an oversized unit is not implemented yet in this strategy (strategy 5 splits it)");
+                return new Decision(DecisionKind.Fail, $"{decision.Reason}; splitting an oversized unit is only available in supervise mode");
             }
 
             if (!decision.CanTakeOver)

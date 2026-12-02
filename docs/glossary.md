@@ -16,7 +16,7 @@ The words Tokonomy uses, in the order you meet them.
 
 **Plan, unit.** The strong model turns your request into a *plan*: a short list of *units*, each a small, checkable piece of work (for a landing page: the HTML, then the CSS, then the JavaScript), with the order they depend on each other.
 
-**Worktree, run branch.** Each run works in its own git worktree on its own branch (`tokonomy/<run-id>`), one commit per unit. Your files are untouched until you merge.
+**Run branch.** Each run executes in place on its own git branch (`tokonomy/<run-id>`), one commit per accepted unit, while hashing tracked files to catch unexpected edits. When the run finishes you choose to stay on the run branch, switch back to your starting branch, or merge.
 
 **Gate.** An automatic pass/fail check that Tokonomy runs on the worker's output before it accepts a unit. A gate is an ordinary command: a build, a linter, a type check, your test suite. Because a command decides, the model's own claim that it finished counts for nothing. A unit is accepted only when every gate passes. Gates are listed under `gates:` in `.tokonomy/policy.yaml` and are detected for your stack by `tokonomy init`.
 
@@ -32,18 +32,18 @@ The words Tokonomy uses, in the order you meet them.
 
 **Blueprint.** The detailed plan the strong model writes by default: what it found in the repository (facts with evidence, assumptions kept apart), the architecture, its decisions (ADRs) and units with exact steps, files to create, modify and avoid, interfaces, edge cases and acceptance criteria. It is checked by code and critiqued by a second strong-model call before you see it.
 
-**Plan revision.** In strategy 5 the plan can change while the run executes it. Each change is validated, applied all-or-nothing, numbered and recorded with its reason and before/after values; completed units never change. The original plan is kept unchanged.
+**Plan revision.** When an oversized unit is split in `supervise` mode, the plan advances a revision so remaining work and completed-unit history stay traceable. The original plan is preserved untouched.
 
-**Intervention.** The strong model stepping in during a run, on a rule-based trigger (the worker reports a blocker, the same failure repeats, retries run out, the worker touches a file it must avoid). Level 1 corrects the worker's instructions, level 2 applies a small fix, level 3 takes the unit over.
+**Intervention.** In `supervise` mode, the strong model stepping in during a run: splitting an oversized unit or taking over after retries run out.
 
-**Lesson.** Something learned from a mistake that later units must respect, shown in their briefs. A lesson with a forbidden pattern is also enforced by the built-in `lessons` check.
+**Lesson.** Historical supervision note or architectural finding carried into later work.
 
-**Worker report.** `tokonomy-report.json`, where the cheap model tells the strong model it is blocked or found something the plan did not know. A signal for supervision, never proof of success.
+**Worker report.** Historical strategy-5 signal file (`tokonomy-report.json`); no longer used by current modes.
 
-**Architectural review.** In strategy 5, the strong model reads a unit's diff after its gates passed, when the unit's risk warrants it. It can approve, send the unit back, or stop it; it can never accept a unit whose gates failed.
+**Architectural review.** In `review` mode, the strong model reads each unit's diff after gates pass for non-blocking comments (plus an optional end-of-run bug-fix pass). In `supervise` mode, it reviews diffs before commit (`risk` or `always`) and can request changes or block a unit; it can never accept a unit whose gates failed.
 
-**Gate isolation (sandbox).** Gates run code the worker wrote, so by default they run in a disposable Windows Sandbox VM with a copy of your source, no network and none of your files. See [gate-isolation.md](gate-isolation.md).
+**Gate isolation (sandbox).** Gates run code the worker wrote, so by default they run inside an isolated container (`docker` or `podman`) or a disposable Windows Sandbox VM with a copy of your source, no network, and none of your host files. See [gate-isolation.md](gate-isolation.md).
 
-**Strategy.** A way of getting a task done, used mainly by the benchmark: `1` strong model alone, `1b` strong model with gates and retries, `2` cheap model alone, `3` plan plus cheap worker without gates, `4` plan plus cheap worker plus gates and takeover (what `tokonomy build` uses), `5` strategy 4 plus adaptive supervision and review (opt-in). See [benchmarking.md](benchmarking.md).
+**Mode.** How a run is supervised: `solo` (strong executor runs every unit with gates), `review` (default: strong plan + cheap worker + gates + non-blocking comments and optional end-of-run bug fixes), `supervise` (strong plan + cheap worker + gates + blocking review + extra edge-case tests + takeover + splitting). In `tokonomy bench`, raw baseline arms (`direct` and `cheap-alone`) are also available via `--arms`. See [benchmarking.md](benchmarking.md).
 
 **Ledger.** The local database (`.tokonomy/ledger.db`) that records every model call, its tokens and cost, every attempt, and every gate result. `tokonomy report` reads it.

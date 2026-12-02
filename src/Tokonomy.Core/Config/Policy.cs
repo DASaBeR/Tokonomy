@@ -23,10 +23,10 @@ public sealed class Policy
     /// <summary>How the architect plans: blueprint detail, self-review and targeted file inspection.</summary>
     public PlanningConfig Planning { get; set; } = new();
 
-    /// <summary>Adaptive supervision (strategy 5): architect interventions, plan revisions, decomposition and recovery.</summary>
+    /// <summary>Supervise-mode splitting and plan revision caps.</summary>
     public SupervisionConfig Supervision { get; set; } = new();
 
-    /// <summary>Per-unit architectural review (strategy 5). Complements the gates; never overrides a failed gate.</summary>
+    /// <summary>Per-unit architectural review (<c>review</c> and <c>supervise</c> modes). Complements the gates; never overrides a failed gate.</summary>
     public ReviewConfig Review { get; set; } = new();
 
     public BudgetConfig Budget { get; set; } = new();
@@ -158,7 +158,7 @@ public sealed class ExecutorSelection
     public string Default { get; set; } = "opencode";
 
     /// <summary>
-    /// The executor that runs the strong model when it does the work itself (strategies 1 and 1b), for setups where the
+    /// The executor that runs the strong model when it does the work itself (<c>solo</c> mode and escalations), for setups where the
     /// cheap model's agent cannot run it: Opus through Claude Code while the cheap model runs through Antigravity.
     /// Unset: the default executor.
     /// </summary>
@@ -306,7 +306,7 @@ public sealed class BudgetConfig
     public string OnArchitectTokenShare { get; set; } = ShareSkipArchitect;
 }
 
-/// <summary><c>planning</c> in policy.yaml. Applies to every strategy that uses an architect plan (3, 4, 5).</summary>
+/// <summary><c>planning</c> in policy.yaml. Applies to every mode that uses an architect plan.</summary>
 public sealed class PlanningConfig
 {
     /// <summary>Ask for an engineering blueprint (analysis, architecture, decisions, detailed units). Off: the original short contract.</summary>
@@ -327,7 +327,7 @@ public sealed class PlanningConfig
     public int MaxContextChars { get; set; } = 60_000;
 }
 
-/// <summary><c>supervision</c> in policy.yaml. Used by strategy 5 (adaptive supervision) only.</summary>
+/// <summary><c>supervision</c> in policy.yaml. Used by <c>supervise</c> mode.</summary>
 public sealed class SupervisionConfig
 {
     /// <summary>Architect interventions (diagnosis plus correction) allowed per unit.</summary>
@@ -352,7 +352,7 @@ public sealed class SupervisionConfig
     public bool WorkerReports { get; set; } = true;
 }
 
-/// <summary><c>review</c> in policy.yaml: the architect reviews a unit's diff after its gates passed (strategy 5).</summary>
+/// <summary><c>review</c> in policy.yaml: the architect reviews a unit's diff after its gates passed.</summary>
 public sealed class ReviewConfig
 {
     public const string Off = "off";

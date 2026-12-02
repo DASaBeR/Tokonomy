@@ -25,8 +25,7 @@ public sealed class PlanSettings : CommonSettings
     [Description("Execution mode: solo, review (default), or supervise.")]
     public string? Mode { get; init; }
 
-    [CommandOption("-s|--strategy <ID>")]
-    [Description("Legacy strategy id (1, 1b, 2, 3, 4, 5) for benchmarks; prefer --mode.")]
+    [CommandOption("-s|--strategy <ID>", IsHidden = true)]
     public string? Strategy { get; init; }
 
     [CommandOption("--no-questions")]
@@ -42,6 +41,12 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
 {
     public override async Task<int> ExecuteAsync(CommandContext context, PlanSettings settings, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(settings.Strategy))
+        {
+            Output.Error(console, "--strategy has been removed; use --mode (solo, review, or supervise).");
+            return ExitCodes.Usage;
+        }
+
         var (config, exit) = await ConfigLocator.LoadOrSetupAsync(console, runner, settings, yes: false, cancellationToken);
         if (config is null)
         {
@@ -69,11 +74,6 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
     internal (ExecutionMode? Mode, bool Quit) ResolveModeWithEstimateScreen(
         Tokonomy.Runtime.Config.TokonomyConfig config, string runId, PlannedTask planned, PlanSettings settings)
     {
-        if (!string.IsNullOrWhiteSpace(settings.Strategy))
-        {
-            return (null, false);
-        }
-
         var prices = Services.LoadPrices(config);
         using var ledger = new SqliteLedger(config.LedgerPath);
         var estimate = RunEstimator.Estimate(planned.Contract, config.Policy, prices, ledger, config.RepoRoot, planned.ArchitectUsd);
@@ -139,54 +139,41 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
     internal async Task<(int Exit, string? RunId, PlannedTask? Planned)> PlanCoreAsync(
         Tokonomy.Runtime.Config.TokonomyConfig config, PlanSettings settings, CancellationToken cancellationToken)
     {
-        ExecutionMode? chosenMode = null;
-        ExecutionMode defaultMode = ExecutionMode.Review;
-        Strategy strategy;
         if (!string.IsNullOrWhiteSpace(settings.Strategy))
         {
-            try
+            Output.Error(console, "--strategy has been removed; use --mode (solo, review, or supervise).");
+            return (ExitCodes.Usage, null, null);
+        }
+
+        ExecutionMode? chosenMode = null;
+        ExecutionMode defaultMode;
+        try
+        {
+            defaultMode = ExecutionModes.Parse(config.Policy.DefaultMode);
+        }
+        catch (ArgumentException ex)
+        {
+            Output.Error(console, ex.Message);
+            return (ExitCodes.ConfigError, null, null);
+        }
+
+        if (!string.IsNullOrWhiteSpace(settings.Mode))
+        {
+            if (!ExecutionModes.TryParse(settings.Mode, out var parsedMode))
             {
-                strategy = Strategy.Parse(settings.Strategy);
-            }
-            catch (ArgumentException ex)
-            {
-                Output.Error(console, ex.Message);
+                Output.Error(console, $"--mode must be 'solo', 'review', or 'supervise' (got '{settings.Mode}').");
                 return (ExitCodes.Usage, null, null);
             }
+
+            chosenMode = parsedMode;
         }
-        else
+        else if (settings.Json || settings.NoQuestions || !Ui.IsInteractive(console))
         {
-            try
-            {
-                defaultMode = ExecutionModes.Parse(config.Policy.DefaultMode);
-            }
-            catch (ArgumentException ex)
-            {
-                Output.Error(console, ex.Message);
-                return (ExitCodes.ConfigError, null, null);
-            }
-
-            if (!string.IsNullOrWhiteSpace(settings.Mode))
-            {
-                if (!ExecutionModes.TryParse(settings.Mode, out var parsedMode))
-                {
-                    Output.Error(console, $"--mode must be 'solo', 'review', or 'supervise' (got '{settings.Mode}').");
-                    return (ExitCodes.Usage, null, null);
-                }
-
-                chosenMode = parsedMode;
-            }
-            else if (settings.Json || settings.NoQuestions || !Ui.IsInteractive(console))
-            {
-                chosenMode = defaultMode;
-            }
-
-            strategy = Strategy.Default;
+            chosenMode = defaultMode;
         }
 
-        var workerIsStrong = chosenMode is { } cm
-            ? Tokonomy.Runtime.Orchestration.Mode.For(cm).WorkerIsStrong
-            : !string.IsNullOrWhiteSpace(settings.Strategy) ? strategy.WorkerIsStrong : Tokonomy.Runtime.Orchestration.Mode.For(defaultMode).WorkerIsStrong;
+        var effectiveMode = chosenMode ?? defaultMode;
+        var workerIsStrong = Tokonomy.Runtime.Orchestration.Mode.For(effectiveMode).WorkerIsStrong;
         var models = config.Policy.Models;
         if (string.IsNullOrWhiteSpace(models.Architect) || (!workerIsStrong && string.IsNullOrWhiteSpace(models.Worker)))
         {
@@ -216,7 +203,7 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         ledger.StartRun(new RunRecord
         {
             Id = runId,
-            Strategy = chosenMode?.ToWire() ?? (!string.IsNullOrWhiteSpace(settings.Strategy) ? strategy.Id : defaultMode.ToWire()),
+            Strategy = effectiveMode.ToWire(),
             Mode = chosenMode?.ToWire(),
             ArchitectModel = models.Architect,
             WorkerModel = workerIsStrong ? models.Architect : models.Worker,
@@ -231,22 +218,22 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         PlannedTask planned;
         try
         {
-            var provider = strategy.UsesArchitectPlan ? services.ProviderFactory(config, prices) : null;
-            var canAsk = strategy.UsesArchitectPlan && !settings.Json && !settings.NoQuestions && Ui.IsInteractive(console);
+            var provider = services.ProviderFactory(config, prices);
+            var canAsk = !settings.Json && !settings.NoQuestions && Ui.IsInteractive(console);
             if (canAsk)
             {
                 // Questions are prompts, which cannot run inside a spinner, so each architect call spins on its own.
-                var spinning = new SpinningProvider(provider!, console, $"{models.Architect} is planning (a few minutes; a big project can take 10+)");
-                planned = await TaskPlanning.PlanAsync(strategy, settings.Task, config.RepoRoot, baseSha, runId, spinning, models.Architect, ledger, git, cancellationToken,
+                var spinning = new SpinningProvider(provider, console, $"{models.Architect} is planning (a few minutes; a big project can take 10+)");
+                planned = await TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, spinning, models.Architect, ledger, git, cancellationToken,
                     config.Policy.Acceptance, ClarifyPrompt.For(console), config.Policy, stage => Ui.Note(console, stage));
             }
             else
             {
-                planned = strategy.UsesArchitectPlan && !settings.Json
+                planned = !settings.Json
                     ? await Ui.SpinAsync(console, $"{models.Architect} is planning (a few minutes; a big project can take 10+)", () =>
-                        TaskPlanning.PlanAsync(strategy, settings.Task, config.RepoRoot, baseSha, runId, provider, models.Architect, ledger, git, cancellationToken, config.Policy.Acceptance,
+                        TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, provider, models.Architect, ledger, git, cancellationToken, config.Policy.Acceptance,
                             policy: config.Policy))
-                    : await TaskPlanning.PlanAsync(strategy, settings.Task, config.RepoRoot, baseSha, runId, provider, models.Architect, ledger, git, cancellationToken, config.Policy.Acceptance,
+                    : await TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, provider, models.Architect, ledger, git, cancellationToken, config.Policy.Acceptance,
                         policy: config.Policy);
             }
         }
@@ -262,25 +249,22 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         {
             RunId = runId,
             Task = settings.Task,
-            Strategy = chosenMode?.ToWire() ?? (!string.IsNullOrWhiteSpace(settings.Strategy) ? strategy.Id : defaultMode.ToWire()),
+            Strategy = effectiveMode.ToWire(),
             Mode = chosenMode?.ToWire(),
             BaseSha = baseSha,
             Created = DateTimeOffset.UtcNow,
             Contract = planned.Contract,
-            Readiness = strategy.UsesArchitectPlan ? planned.Assessment.Readiness : null,
+            Readiness = planned.Assessment.Readiness,
             Issues = planned.Assessment.Issues.Select(i => (i.Blocking ? "" : "(advice) ") + i).ToList(),
         });
 
         if (settings.Json)
         {
-            var estimate = string.IsNullOrWhiteSpace(settings.Strategy)
-                ? RunEstimator.Estimate(planned.Contract, config.Policy, prices, ledger, config.RepoRoot, planned.ArchitectUsd)
-                : null;
+            var estimate = RunEstimator.Estimate(planned.Contract, config.Policy, prices, ledger, config.RepoRoot, planned.ArchitectUsd);
             Output.Json(console, new
             {
                 run_id = runId,
                 mode = chosenMode?.ToWire(),
-                strategy = chosenMode?.ToWire() ?? strategy.Id,
                 base_sha = baseSha,
                 architect_usd = planned.ArchitectUsd,
                 cost_by_purpose = planned.CostByPurpose,

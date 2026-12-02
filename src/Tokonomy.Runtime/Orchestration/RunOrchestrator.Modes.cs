@@ -69,7 +69,7 @@ public sealed partial class RunOrchestrator
                 return new ModeDecisionStep((ModeDecisionAction)r.Action, r.Note, r.Feedback);
             }, TaskScheduler.Default);
 
-    internal async Task<DecisionResumeStep?> TryResumeAnsweredHumanDecisionForModeAsync(
+    internal static async Task<DecisionResumeStep?> TryResumeAnsweredHumanDecisionForModeAsync(
         RunContext ctx, WorkUnit unit, UnitState state, UnitTrack track, string unitStart,
         HashSet<string> approvedProtectedPaths, bool isBugFixUnit, CancellationToken ct)
     {
@@ -81,9 +81,9 @@ public sealed partial class RunOrchestrator
         return await TryResumeAnsweredHumanDecisionAsync(ctx, unit, state, track, unitStart, approvedProtectedPaths, ct);
     }
 
-    internal static Task<(RunResult Run, WorkerReport? Report)> InspectAttemptForModeAsync(
-        WorkspaceWatch watch, RunResult run, RunArtifacts artifacts, string label, string? reportRoot, CancellationToken ct) =>
-        InspectAttemptAsync(watch, run, artifacts, label, reportRoot, ct);
+    internal static Task<RunResult> InspectAttemptForModeAsync(
+        WorkspaceWatch watch, RunResult run, RunArtifacts artifacts, string label, CancellationToken ct) =>
+        InspectAttemptAsync(watch, run, artifacts, label, ct);
 
     internal static Task<(List<GateResult> Results, List<string?> Logs)> RunGatesForModeAsync(
         RunRequest request, string label, string workdir, UnitDiff diff, GateSession gates,
@@ -99,7 +99,7 @@ public sealed partial class RunOrchestrator
 
     internal Task<TakeoverResult> TakeOverForModeAsync(
         RunContext ctx, WorkUnit unit, string unitStart, UnitState state, Decision decision, UnitDiff diff, List<GateResult> gateResults, CancellationToken ct) =>
-        TakeOverAsync(ctx, unit, unitStart, state, decision, diff, gateResults, ct, track: null);
+        TakeOverAsync(ctx, unit, unitStart, state, decision, diff, gateResults, ct);
 
     internal long RecordAttemptForMode(AttemptRecord record, List<GateResult> gates, List<string?> gateLogs)
     {
@@ -997,7 +997,7 @@ public sealed partial class RunOrchestrator
             RunId = request.RunId,
             Task = request.Contract.Task,
             Mode = ctx.Mode?.Id,
-            Strategy = ctx.Mode?.Id ?? (request.RawPrompt ? "direct" : request.AdaptiveSupervision ? "5" : "4"),
+            Strategy = ctx.Mode?.Id ?? ledger.GetRun(request.RunId)?.Strategy ?? (request.RawPrompt ? "direct" : "cheap-alone"),
             Status = RunReports.MapMachineStatus(status),
             ExitCode = status switch
             {

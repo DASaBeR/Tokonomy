@@ -52,13 +52,13 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
         }
 
         var table = new Table().Border(TableBorder.Rounded)
-            .AddColumns("Run", "Task", "Strategy", "Status", "Started (UTC)", "Cost");
+            .AddColumns("Run", "Task", "Mode", "Status", "Started (UTC)", "Cost");
         foreach (var run in runs)
         {
             table.AddRow(
                 Markup.Escape(run.Id),
                 Markup.Escape(run.TaskId),
-                Markup.Escape(run.Strategy),
+                Markup.Escape(Tokonomy.Runtime.Orchestration.RunReports.FormatModeOrStrategy(run.Mode, run.Strategy)),
                 StatusMarkup(run.Status),
                 run.Started.UtcDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
                 Money(run.TotalUsd, run.CostSource != CostSource.Metered) + (run.CostSource == CostSource.Unknown ? " [red]+ unpriced[/]" : ""));
@@ -130,7 +130,7 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
         }
 
         var run = summary.Run;
-        console.MarkupLine($"Task: [bold]{Markup.Escape(run.TaskId)}[/]   Strategy: {Markup.Escape(run.Strategy)}   Status: {StatusMarkup(run.Status)}");
+        console.MarkupLine($"Task: [bold]{Markup.Escape(run.TaskId)}[/]   Mode: {Markup.Escape(Tokonomy.Runtime.Orchestration.RunReports.FormatModeOrStrategy(run.Mode, run.Strategy))}   Status: {StatusMarkup(run.Status)}");
 
         var table = new Table().Border(TableBorder.Rounded).AddColumns("Tier", "Calls", "Input tok", "Output tok", "Cost");
         foreach (var tier in summary.Tiers)

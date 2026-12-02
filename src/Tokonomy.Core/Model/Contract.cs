@@ -66,6 +66,13 @@ public sealed record Contract
 
         return ids;
     }
+
+    /// <summary>Single-unit contract for bench baseline arms without an architect plan: the task text is the spec.</summary>
+    public static Contract SingleUnit(string task) => new()
+    {
+        Task = task,
+        Units = [new WorkUnit { Id = "U1", Title = "Complete the task", Spec = task }],
+    };
 }
 
 public sealed record AcceptanceCriterion(string Id, string Text);

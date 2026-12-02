@@ -90,7 +90,7 @@ public static class Scaffolder
         sb.AppendLine($"  default: {(choices is null ? "opencode" : Sources.Executor(choices.Cheap))}");
         if (choices is not null && !choices.Strong.IsApi && Sources.Executor(choices.Strong) != Sources.Executor(choices.Cheap))
         {
-            sb.AppendLine($"  strong: {Sources.Executor(choices.Strong)}   # runs the strong model when it does the work itself (benchmark strategies 1 and 1b)");
+            sb.AppendLine($"  strong: {Sources.Executor(choices.Strong)}   # runs the strong model when it does the work itself (solo mode and escalations)");
         }
         sb.AppendLine();
         sb.AppendLine("# Run once per run in the fresh worktree, before the baseline (network allowed).");
@@ -149,17 +149,16 @@ public static class Scaffolder
         sb.AppendLine("  allowed_dependencies: []   # packages you approve in advance, e.g. [xunit, \"Microsoft.*\"]; a trailing * matches a prefix");
         sb.AppendLine("  worker_timeout_seconds: 1200");
         sb.AppendLine();
-        sb.AppendLine("# How the strong model plans and supervises. Docs: docs/adaptive-supervision.md.");
+        sb.AppendLine("# How the strong model plans and reviews. Docs: docs/config.md.");
+        sb.AppendLine("default_mode: review         # solo | review | supervise");
+        sb.AppendLine("extra_tests: risky_units     # supervise only: every_unit | risky_units | none");
+        sb.AppendLine();
         sb.AppendLine("planning:");
         sb.AppendLine("  blueprint: true            # analysis, architecture, decisions and detailed units");
         sb.AppendLine("  critique: true             # a second strong-model call reviews the plan before you see it");
         sb.AppendLine("  max_revision_rounds: 1");
         sb.AppendLine();
-        sb.AppendLine("supervision:                 # strategy 5 (opt-in: --strategy 5)");
-        sb.AppendLine("  max_interventions_per_unit: 2");
-        sb.AppendLine("  max_interventions_per_run: 6");
-        sb.AppendLine();
-        sb.AppendLine("review:                      # strategy 5: architect review of units whose gates passed");
+        sb.AppendLine("review:                      # supervise mode: architect review of units whose gates passed");
         sb.AppendLine("  mode: risk                 # off | risk | always");
         sb.AppendLine();
         sb.AppendLine("budget:");

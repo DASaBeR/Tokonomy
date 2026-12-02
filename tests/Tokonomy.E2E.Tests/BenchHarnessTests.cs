@@ -116,7 +116,7 @@ public sealed class BenchHarnessTests : IDisposable
             taskset, config,
             new BenchOptions
             {
-                Strategies = [Strategy.CheapOnly, Strategy.Direct],
+                Arms = [BenchArm.CheapAlone, BenchArm.Direct],
                 Repeat = 3,
                 Seed = 42,
                 Judge = true,
@@ -145,7 +145,7 @@ public sealed class BenchHarnessTests : IDisposable
         using var ledger = new SqliteLedger(config.LedgerPath);
 
         var benchId = await Runner(ledger).RunAsync(
-            taskset, config, new BenchOptions { Strategies = [Strategy.CheapOnly, Strategy.Direct], Repeat = 5, MaxTrials = 3 },
+            taskset, config, new BenchOptions { Arms = [BenchArm.CheapAlone, BenchArm.Direct], Repeat = 5, MaxTrials = 3 },
             Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer: null, default);
 
         Assert.Equal(3, ledger.ListBenchResults(benchId).Count);
@@ -170,7 +170,7 @@ public sealed class BenchHarnessTests : IDisposable
         var runner = new BenchRunner(new ProcessRunner(), ledger, new Supervisor(), provider: null, executorFactory: _ => new LimitedExecutor());
 
         var benchId = await runner.RunAsync(
-            taskset, config, new BenchOptions { Strategies = [Strategy.CheapOnly], Repeat = 6, StopAfterConsecutiveInfraFailures = 2 },
+            taskset, config, new BenchOptions { Arms = [BenchArm.CheapAlone], Repeat = 6, StopAfterConsecutiveInfraFailures = 2 },
             Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer, default);
 
         var results = ledger.ListBenchResults(benchId);
@@ -188,7 +188,7 @@ public sealed class BenchHarnessTests : IDisposable
         using var ledger = new SqliteLedger(config.LedgerPath);
 
         var benchId = await Runner(ledger).RunAsync(
-            taskset, config, new BenchOptions { Strategies = [Strategy.Direct], Repeat = 1 },
+            taskset, config, new BenchOptions { Arms = [BenchArm.Direct], Repeat = 1 },
             Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer: null, default);
 
         var result = Assert.Single(ledger.ListBenchResults(benchId));
@@ -206,7 +206,7 @@ public sealed class BenchHarnessTests : IDisposable
                 new BenchJudge("opus", new ScriptedJudge(Approve), "opus"),
                 new BenchJudge("gemini", new ScriptedJudge(Concerns), "gemini"),
                 new BenchJudge("deepseek", new ScriptedJudge("", fail: true), "deepseek"))
-            .RunAsync(taskset, config, new BenchOptions { Strategies = [Strategy.CheapOnly], Repeat = 1, Judge = true },
+            .RunAsync(taskset, config, new BenchOptions { Arms = [BenchArm.CheapAlone], Repeat = 1, Judge = true },
                 Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer: null, default);
 
         var result = Assert.Single(ledger.ListBenchResults(benchId));
@@ -217,7 +217,7 @@ public sealed class BenchHarnessTests : IDisposable
 
         var markdown = BenchReport.Markdown(benchId, ledger.ListBenchResults(benchId));
         Assert.Contains("## Judges (reported separately)", markdown, StringComparison.Ordinal);
-        Assert.Contains("| Strategy | deepseek | gemini | opus | Unanimous approve |", markdown, StringComparison.Ordinal);
+        Assert.Contains("| Arm | deepseek | gemini | opus | Unanimous approve |", markdown, StringComparison.Ordinal);
         Assert.Contains("0/1", markdown, StringComparison.Ordinal); // not unanimous: gemini had concerns
     }
 
@@ -230,7 +230,7 @@ public sealed class BenchHarnessTests : IDisposable
         var free = new ScriptedJudge(Approve, usd: 0.50m);
 
         var benchId = await Runner(ledger, new BenchJudge("paid", paid, "p", Metered: true), new BenchJudge("sub", free, "s"))
-            .RunAsync(taskset, config, new BenchOptions { Strategies = [Strategy.CheapOnly], Repeat = 3, Judge = true, MaxJudgeUsd = 0.05m },
+            .RunAsync(taskset, config, new BenchOptions { Arms = [BenchArm.CheapAlone], Repeat = 3, Judge = true, MaxJudgeUsd = 0.05m },
                 Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer: null, default);
 
         var results = ledger.ListBenchResults(benchId);
@@ -302,7 +302,7 @@ public sealed class BenchHarnessTests : IDisposable
         var benchId = await Runner(ledger, new BenchJudge("opus", judge, "opus")).RunAsync(
             taskset, config, new BenchOptions
             {
-                Strategies = [Strategy.CheapOnly],
+                Arms = [BenchArm.CheapAlone],
                 Repeat = 1,
                 Judge = true,
             },
@@ -323,5 +323,48 @@ public sealed class BenchHarnessTests : IDisposable
         Assert.Equal(1, cov.GetProperty("reviewed").GetInt32());
         Assert.Equal(0, cov.GetProperty("unreviewed").GetInt32());
         Assert.False(cov.GetProperty("truncated").GetBoolean());
+    }
+
+    private sealed class FiveArmArchitect : IProvider
+    {
+        private static readonly string[] PlanFiles = ["app.txt"];
+        private static readonly string[] PlanSteps = ["write app.txt"];
+
+        public Task<ProviderResponse> CompleteAsync(ProviderRequest request, CancellationToken ct)
+        {
+            var isReview = request.System.Contains("review", StringComparison.OrdinalIgnoreCase);
+            var text = isReview
+                ? JsonSerializer.Serialize(new { verdict = "approve", summary = "ok", concerns = Array.Empty<string>(), bugs = Array.Empty<object>(), findings = Array.Empty<object>() })
+                : JsonSerializer.Serialize(new
+                {
+                    task = "change app.txt",
+                    schema_version = 2,
+                    units = new[]
+                    {
+                        new { id = "U1", title = "Feature", spec = "Write feature v2 to app.txt", files = PlanFiles, steps = PlanSteps },
+                    },
+                });
+            return Task.FromResult(new ProviderResponse(text, request.Model, 100, 20, 0, 0.01m));
+        }
+    }
+
+    [Fact]
+    public async Task Bench_runs_all_five_arms_solo_review_supervise_direct_and_cheap_alone_with_fakes()
+    {
+        var (taskset, config) = Setup();
+        using var ledger = new SqliteLedger(config.LedgerPath);
+        var runner = new BenchRunner(
+            new ProcessRunner(), ledger, new Supervisor(), provider: new FiveArmArchitect(),
+            executorFactory: session => new CostingExecutor(ledger, Path.GetFileName(Path.GetDirectoryName(session.LogDirectory))!, 0.01m));
+
+        var benchId = await runner.RunAsync(
+            taskset, config,
+            new BenchOptions { Arms = BenchArm.All.ToList(), Repeat = 1 },
+            Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer: null, default);
+
+        var results = ledger.ListBenchResults(benchId);
+        Assert.Equal(5, results.Count);
+        Assert.Equal(["cheap-alone", "direct", "review", "solo", "supervise"], results.Select(r => r.Strategy).Order().ToArray());
+        Assert.All(results, r => Assert.True(r.Accepted, $"{r.Strategy} was not accepted: {r.Note}"));
     }
 }

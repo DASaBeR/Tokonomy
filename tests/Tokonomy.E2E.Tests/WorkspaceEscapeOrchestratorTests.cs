@@ -55,7 +55,7 @@ public sealed class WorkspaceEscapeOrchestratorTests : IDisposable
 
     private async Task<RunOutcome> Run(FakeExecutor executor, Policy policy, IProvider? architect = null)
     {
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = Strategy.Supervised.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "supervise", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), s =>
         {
             executor.Session = s;
@@ -136,7 +136,7 @@ public sealed class WorkspaceEscapeOrchestratorTests : IDisposable
                 File.WriteAllText(Path.Combine(dir, "app.txt"), "feature v2\n");
             });
 
-            wtLedger.StartRun(new RunRecord { Id = "run-wt", Strategy = Strategy.Supervised.Id, TaskId = "t", Repo = subWt, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+            wtLedger.StartRun(new RunRecord { Id = "run-wt", Strategy = "4", TaskId = "t", Repo = subWt, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
             var orchestrator = new RunOrchestrator(new ProcessRunner(), wtLedger, new Supervisor(), s =>
             {
                 executor.Session = s;
@@ -214,7 +214,7 @@ public sealed class WorkspaceEscapeOrchestratorTests : IDisposable
 
     private async Task<RunOutcome> RunWithSessionCapture(FakeExecutor runner, FakeExecutor sessionHolder, Policy policy)
     {
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = Strategy.Supervised.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "supervise", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), s =>
         {
             sessionHolder.Session = s;

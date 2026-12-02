@@ -37,6 +37,9 @@ public sealed class RunSettings : CommonSettings
     [Description("Execution mode override: solo, review, or supervise.")]
     public string? Mode { get; init; }
 
+    [CommandOption("-s|--strategy <ID>", IsHidden = true)]
+    public string? Strategy { get; init; }
+
     [CommandOption("--extra-tests <POLICY>")]
     [Description("Extra edge-case tests in supervise mode: every_unit, risky_units, or none.")]
     public string? ExtraTests { get; init; }
@@ -66,6 +69,12 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
 {
     public override async Task<int> ExecuteAsync(CommandContext context, RunSettings settings, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(settings.Strategy))
+        {
+            Output.Error(console, "--strategy has been removed; use --mode (solo, review, or supervise).");
+            return ExitCodes.Usage;
+        }
+
         var config = ConfigLocator.LoadOrReport(console, settings, out var exit);
         if (config is null)
         {
@@ -176,6 +185,12 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
     internal async Task<(int Exit, RunOutcome? Outcome)> RunPlanAsync(
         Tokonomy.Runtime.Config.TokonomyConfig config, RunSettings settings, bool quietHeader, bool askEndOfRunBranch, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(settings.Strategy))
+        {
+            Output.Error(console, "--strategy has been removed; use --mode (solo, review, or supervise).");
+            return (ExitCodes.Usage, null);
+        }
+
         using var ledger = new SqliteLedger(config.LedgerPath);
         if (settings.Resume is not null && (settings.Plan is not null || settings.Again))
         {
@@ -281,7 +296,7 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         var artifacts = new RunArtifacts(config.ConfigDirectory, runId, string.IsNullOrEmpty(key) ? [] : [key]);
         var plan = RunArtifacts.LoadPlan(artifacts.PlanPath);
 
-        ExecutionMode? modeKind = null;
+        ExecutionMode modeKind;
         if (!string.IsNullOrWhiteSpace(settings.Mode))
         {
             if (!ExecutionModes.TryParse(settings.Mode, out var parsedMode))
@@ -296,6 +311,15 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         {
             modeKind = savedMode;
         }
+        else if (ExecutionModes.TryParse(plan.Strategy, out var stratAsMode))
+        {
+            modeKind = stratAsMode;
+        }
+        else
+        {
+            Output.Error(console, $"Plan '{runId}' uses legacy strategy '{plan.Strategy}', which has been removed. Re-plan with `tokonomy plan`, or run it with `--mode solo|review|supervise`.");
+            return (ExitCodes.Usage, null);
+        }
 
         ExtraTestsPolicy? extraTestsOverride = null;
         if (!string.IsNullOrWhiteSpace(settings.ExtraTests))
@@ -309,24 +333,13 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             extraTestsOverride = parsedExtra;
         }
 
-        Strategy strategy;
-        if (modeKind is null && ExecutionModes.TryParse(plan.Strategy, out var stratAsMode))
-        {
-            modeKind = stratAsMode;
-            strategy = Strategy.Default;
-        }
-        else
-        {
-            strategy = modeKind is not null ? Strategy.Default : Strategy.Parse(plan.Strategy);
-        }
-
-        var mode = modeKind is { } mk ? Mode.For(mk) : null;
+        var mode = Mode.For(modeKind);
         var loadedPrices = Services.LoadPrices(config);
 
         // If a saved plan has no locked-in mode yet (e.g. user quit from `plan` estimate screen) and we are interactive
         // without `--mode`, let the estimate screen pick the mode before starting.
         if (resume is null && string.IsNullOrWhiteSpace(settings.Mode) && string.IsNullOrWhiteSpace(plan.Mode)
-            && modeKind is not null && Ui.IsInteractive(console) && !settings.Json)
+            && Ui.IsInteractive(console) && !settings.Json)
         {
             var est = RunEstimator.Estimate(plan.Contract, policy, loadedPrices, ledger, config.RepoRoot, record.TotalUsd, extraTestsOverride);
             var picked = Ui.AskModeFromEstimate(console, est, record.TotalUsd, record.CostSource != CostSource.Metered, settings.ExplainEstimate);
@@ -340,7 +353,7 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             mode = Mode.For(picked.Value);
             artifacts.SavePlan(plan with { Mode = picked.Value.ToWire(), Strategy = picked.Value.ToWire() });
         }
-        else if (settings.ExplainEstimate && !settings.Json && mode is not null)
+        else if (settings.ExplainEstimate && !settings.Json)
         {
             var est = RunEstimator.Estimate(plan.Contract, policy, loadedPrices, ledger, config.RepoRoot, record.TotalUsd, extraTestsOverride);
             Ui.EstimateScreen(console, est, record.TotalUsd, record.CostSource != CostSource.Metered);
@@ -354,7 +367,7 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             artifacts.WriteFile($"prices-{DateTimeOffset.UtcNow:yyyyMMdd'T'HHmmss'Z'}.yaml", File.ReadAllText(pricesFile));
         }
 
-        var workerIsStrong = mode?.WorkerIsStrong ?? strategy.WorkerIsStrong;
+        var workerIsStrong = mode.WorkerIsStrong;
         var executorName = policy.Executors.For(workerIsStrong);
         var executor = config.Executors.Executors[executorName];
         var strongExecutorName = policy.Executors.For(strongModelDoesTheWork: true);
@@ -365,30 +378,21 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             Ui.Banner(console, $"run {runId}");
         }
 
-        if (mode is not null)
-        {
-            Ui.Note(console, $"mode {mode.DisplayName} ({mode.Id}) · executor {executorName} · worker {(mode.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
-        }
-        else
-        {
-            Ui.Note(console, $"strategy {strategy.Id} ({strategy.Description}) · executor {executorName} · worker {(strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
-        }
+        Ui.Note(console, $"mode {mode.DisplayName} ({mode.Id}) · executor {executorName} · worker {(mode.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
 
         if (plan.Readiness is { } readiness && readiness != Tokonomy.Core.Planning.PlanReadiness.Ready)
         {
             Output.Warn(console, $"This plan was {Ui.Readiness(readiness)} when it was made ({plan.Issues.Count(i => !i.StartsWith("(advice)", StringComparison.Ordinal))} issue(s)); the gates still decide every unit.");
         }
+
         IProvider? architect = null;
-        if (mode is not null || strategy.AllowEscalation)
+        try
         {
-            try
-            {
-                architect = services.ProviderFactory(config, Services.LoadPrices(config));
-            }
-            catch (MissingApiKeyException ex)
-            {
-                Output.Warn(console, $"{ex.Message} Takeover / review is disabled for this run.");
-            }
+            architect = services.ProviderFactory(config, Services.LoadPrices(config));
+        }
+        catch (MissingApiKeyException ex)
+        {
+            Output.Warn(console, $"{ex.Message} Takeover / review is disabled for this run.");
         }
 
         var executorDetectedVersion = services.ExecutorFactory is null
@@ -427,10 +431,8 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 ReportsDir = settings.ReportsDir,
                 Artifacts = artifacts,
                 WorkerModel = workerIsStrong ? policy.Models.Architect : policy.Models.Worker,
-                UseGates = mode is not null || strategy.UseGates,
-                AllowEscalation = mode is not null || strategy.AllowEscalation,
-                AdaptiveSupervision = mode is null && strategy.AdaptiveSupervision,
-                MaxAttempts = mode is not null ? null : strategy.MaxAttempts,
+                UseGates = true,
+                AllowEscalation = true,
                 Prices = Services.LoadPrices(config),
                 UpstreamKey = key,
                 AlreadySpentUsd = record.TotalUsd,

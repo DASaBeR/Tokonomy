@@ -358,6 +358,27 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
         }
     }
 
+    public static string FormatModeOrStrategy(string? mode, string? strategy)
+    {
+        if (!string.IsNullOrWhiteSpace(mode))
+        {
+            return mode;
+        }
+
+        if (ExecutionModes.TryParse(strategy, out var parsedMode))
+        {
+            return parsedMode.ToWire();
+        }
+
+        if (string.Equals(strategy, "direct", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(strategy, "cheap-alone", StringComparison.OrdinalIgnoreCase))
+        {
+            return strategy!;
+        }
+
+        return string.IsNullOrWhiteSpace(strategy) ? "-" : $"legacy strategy {strategy}";
+    }
+
     public static string MapMachineStatus(RunStatus status) => status switch
     {
         RunStatus.Pass => "completed",
@@ -372,7 +393,7 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
         sb.AppendLine($"# Tokonomy Run Summary — {doc.RunId}");
         sb.AppendLine();
         sb.AppendLine($"- **Task:** {doc.Task}");
-        sb.AppendLine($"- **Mode / Strategy:** {doc.Mode ?? doc.Strategy}");
+        sb.AppendLine($"- **Mode:** {FormatModeOrStrategy(doc.Mode, doc.Strategy)}");
         sb.AppendLine($"- **Status:** `{doc.Status}` (exit code {doc.ExitCode})");
         sb.AppendLine($"- **Branch:** `{doc.Branch}` (base `{doc.BaseSha}`, head `{doc.HeadSha}`)");
         sb.AppendLine($"- **Dirty workspace choice:** `{doc.DirtyWorkspaceChoice}`");

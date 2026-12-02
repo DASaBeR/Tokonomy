@@ -10,7 +10,7 @@ namespace Tokonomy.Runtime.Orchestration;
 
 public sealed record PlannedTask(Contract Contract, decimal ArchitectUsd, bool CostEstimated)
 {
-    /// <summary>The plan's engineering-quality verdict (always Ready for strategies without an architect plan).</summary>
+    /// <summary>The plan's engineering-quality verdict (always Ready when planning is skipped).</summary>
     public PlanAssessment Assessment { get; init; } = new(PlanReadiness.Ready, []);
 
     public PlanCritique? Critique { get; init; }
@@ -21,7 +21,7 @@ public sealed record PlannedTask(Contract Contract, decimal ArchitectUsd, bool C
     public IReadOnlyDictionary<string, decimal> CostByPurpose { get; init; } = new Dictionary<string, decimal>();
 }
 
-/// <summary>Produces a contract for a strategy and records architect spend in the ledger.</summary>
+/// <summary>Produces a contract and records architect spend in the ledger.</summary>
 public static class TaskPlanning
 {
     /// <param name="policy">
@@ -29,20 +29,19 @@ public static class TaskPlanning
     /// file inspection) and its budget caps the extra rounds. When null, the original single-contract planning is used.
     /// </param>
     public static async Task<PlannedTask> PlanAsync(
-        Strategy strategy, string task, string repoRoot, string baseSha, string runId,
+        bool usesArchitectPlan, string task, string repoRoot, string baseSha, string runId,
         IProvider? provider, string architectModel, ILedger ledger, GitCli git, CancellationToken ct,
         AcceptanceConfig? acceptance = null, Clarifier? clarifier = null, Policy? policy = null, Action<string>? onStage = null)
     {
-        ArgumentNullException.ThrowIfNull(strategy);
         ArgumentNullException.ThrowIfNull(ledger);
-        if (!strategy.UsesArchitectPlan)
+        if (!usesArchitectPlan)
         {
-            return new PlannedTask(Strategy.SingleUnit(task), 0, false);
+            return new PlannedTask(Contract.SingleUnit(task), 0, false);
         }
 
         if (provider is null)
         {
-            throw new InvalidOperationException("This strategy needs the architect provider.");
+            throw new InvalidOperationException("Planning requires the architect provider.");
         }
 
         onStage?.Invoke("reading the repository");

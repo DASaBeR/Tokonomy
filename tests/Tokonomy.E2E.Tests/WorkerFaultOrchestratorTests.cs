@@ -46,10 +46,10 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         Rules = [new Rule("R1", "keep it small")],
     };
 
-    private async Task<RunOutcome> Run(FakeExecutor executor, Strategy strategy, IProvider? architect, Policy? policy = null)
+    private async Task<RunOutcome> Run(FakeExecutor executor, bool allowEscalation, IProvider? architect, Policy? policy = null)
     {
         policy ??= PolicyWithGate();
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = strategy.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "supervise", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, architect: architect);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -62,9 +62,8 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, "run-1"),
             WorkerModel = "cheap",
-            UseGates = strategy.UseGates,
-            AllowEscalation = strategy.AllowEscalation,
-            MaxAttempts = strategy.MaxAttempts,
+            UseGates = true,
+            AllowEscalation = allowEscalation,
         }, null, default);
     }
 
@@ -74,7 +73,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         // The edit is perfect (gate passes) but every run reports a denied command: the session ended early.
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n")) { FaultFor = _ => Denied };
 
-        var outcome = await Run(executor, Strategy.StrongWithGates, architect: null);
+        var outcome = await Run(executor, allowEscalation: false, architect: null);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         var unit = Assert.Single(outcome.Units);
@@ -91,7 +90,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n")) { FaultFor = _ => Denied };
 
-        await Run(executor, Strategy.StrongWithGates, architect: null);
+        await Run(executor, allowEscalation: false, architect: null);
 
         Assert.Contains("command(s) outside the allowlist", executor.Calls[1].Brief.Body, StringComparison.Ordinal);
     }
@@ -102,7 +101,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nothing\n")) { FaultFor = _ => Denied };
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature by the architect"));
 
-        var outcome = await Run(executor, Strategy.Supervised, architect);
+        var outcome = await Run(executor, allowEscalation: true, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var unit = Assert.Single(outcome.Units);
@@ -122,7 +121,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         };
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "feature v2", "feature v3"));
 
-        var outcome = await Run(executor, Strategy.Supervised, architect);
+        var outcome = await Run(executor, allowEscalation: true, architect);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Contains("wrong model", Assert.Single(outcome.Units).Reason, StringComparison.Ordinal);
@@ -150,7 +149,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n"));
         var architect = new FakeArchitect("VERDICT: APPROVE\nSUMMARY: The change does what the task asked.\n");
 
-        var outcome = await Run(executor, Strategy.Supervised, architect, ReviewPolicy());
+        var outcome = await Run(executor, allowEscalation: true, architect, ReviewPolicy());
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(ReviewVerdict.Approve, outcome.Review?.Verdict);
@@ -166,7 +165,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n"));
         var architect = new FakeArchitect("VERDICT: CONCERNS\nSUMMARY: Unrelated edit.\nCONCERNS:\n- app.txt: changed more than asked\n");
 
-        var outcome = await Run(executor, Strategy.Supervised, architect, ReviewPolicy());
+        var outcome = await Run(executor, allowEscalation: true, architect, ReviewPolicy());
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(ReviewVerdict.Concerns, outcome.Review?.Verdict);
@@ -178,7 +177,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n"));
 
-        var outcome = await Run(executor, Strategy.Supervised, new ThrowingArchitect(), ReviewPolicy());
+        var outcome = await Run(executor, allowEscalation: true, new ThrowingArchitect(), ReviewPolicy());
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(ReviewVerdict.Unavailable, outcome.Review?.Verdict);
@@ -190,7 +189,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
     {
         var architect = new FakeArchitect("VERDICT: APPROVE\nSUMMARY: x");
 
-        var off = await Run(new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n")), Strategy.Supervised, architect);
+        var off = await Run(new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n")), allowEscalation: true, architect);
         Assert.Null(off.Review);
         Assert.Empty(architect.Requests);
     }
@@ -201,7 +200,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         var architect = new FakeArchitect("VERDICT: APPROVE\nSUMMARY: x");
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n")) { FaultFor = _ => new WorkerFault(WorkerFaultKind.ModelMismatch, "wrong") };
 
-        var outcome = await Run(executor, Strategy.Supervised, architect, ReviewPolicy());
+        var outcome = await Run(executor, allowEscalation: true, architect, ReviewPolicy());
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Null(outcome.Review);
@@ -216,7 +215,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
             FaultFor = call => call == 1 ? new WorkerFault(WorkerFaultKind.ProcessFailed, "exit code 1") : null,
         };
 
-        var outcome = await Run(executor, Strategy.StrongWithGates, architect: null);
+        var outcome = await Run(executor, allowEscalation: false, architect: null);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(2, executor.Calls.Count);
@@ -237,7 +236,7 @@ public sealed class WorkerFaultOrchestratorTests : IDisposable
         });
         var architect = new FakeArchitect("VERDICT: APPROVE\nSUMMARY: All chunks verified.\n");
 
-        var outcome = await Run(executor, Strategy.Supervised, architect, policy);
+        var outcome = await Run(executor, allowEscalation: true, architect, policy);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(ReviewVerdict.Approve, outcome.Review?.Verdict);

@@ -57,9 +57,17 @@ public sealed class DefectReproductionTests : IDisposable
         ],
     };
 
-    private async Task<RunOutcome> Run(Contract contract, Policy policy, FakeExecutor executor, Strategy strategy, IProvider? architect, PriceTable? prices = null)
+    private async Task<RunOutcome> Run(
+        Contract contract,
+        Policy policy,
+        FakeExecutor executor,
+        ExecutionMode? mode,
+        IProvider? architect,
+        PriceTable? prices = null,
+        string? strategyLabel = null)
     {
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = strategy.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        var modeId = mode?.ToString().ToLowerInvariant();
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = strategyLabel ?? modeId ?? "4", Mode = modeId, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, architect: architect);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -71,11 +79,11 @@ public sealed class DefectReproductionTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, "run-1"),
+            Mode = mode,
             WorkerModel = policy.Models.Worker,
-            UseGates = strategy.UseGates,
-            AllowEscalation = strategy.AllowEscalation,
-            AdaptiveSupervision = strategy.AdaptiveSupervision,
-            MaxAttempts = strategy.MaxAttempts,
+            UseGates = true,
+            AllowEscalation = true,
+            MaxAttempts = 2,
             Prices = prices ?? PriceTable.Empty,
         }, null, default);
     }
@@ -99,8 +107,8 @@ public sealed class DefectReproductionTests : IDisposable
         var prices = new PriceTable(new Dictionary<string, ModelPrice> { ["strong"] = new() { Input = 1m, Output = 10m } });
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "Add 'feature' to app.txt" }] };
 
-        // Adaptive supervision with review on: the architect reviews U1 and reports 1M input + 100k output tokens, no USD.
-        var outcome = await Run(contract, PolicyWithGate(ReviewConfig.Always), executor, Strategy.Adaptive, new TokensOnlyArchitect(Approve()), prices);
+        // Supervise mode with review on: the architect reviews U1 and reports 1M input + 100k output tokens, no USD.
+        var outcome = await Run(contract, PolicyWithGate(ReviewConfig.Always), executor, ExecutionMode.Supervise, new TokensOnlyArchitect(Approve()), prices);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var architect = _ledger.GetSummary("run-1")!.Tiers.Single(t => t.Role == LlmRole.Architect);
@@ -125,7 +133,7 @@ public sealed class DefectReproductionTests : IDisposable
         // "Run" here means one orchestrator run (one `tokonomy run`), not a bench session. If the chosen fix is to REMOVE
         // the key instead, delete this test and add a config-validation test that rejects it.
         // U1's review pushes spend past the cap, so U2's worker must never start.
-        var outcome = await Run(TwoUnits(), policy, executor, Strategy.Adaptive, new FakeArchitect(Approve()));
+        var outcome = await Run(TwoUnits(), policy, executor, ExecutionMode.Supervise, new FakeArchitect(Approve()));
 
         Assert.Equal(RunStatus.AbortedBudget, outcome.Status);
         Assert.Single(outcome.Units, u => u.Status == "accepted");
@@ -147,7 +155,7 @@ public sealed class DefectReproductionTests : IDisposable
         };
         var architect = new FakeArchitect(Approve());
 
-        var outcome = await Run(TwoUnits(), policy, executor, Strategy.Adaptive, architect);
+        var outcome = await Run(TwoUnits(), policy, executor, ExecutionMode.Supervise, architect);
 
         // U1's review is the only architect call; U2's (optional) review is skipped and U2 is still accepted.
         Assert.Single(architect.Requests);
@@ -178,13 +186,14 @@ public sealed class DefectReproductionTests : IDisposable
         {
             RunId = "run-1",
             Task = "t",
-            Strategy = Strategy.Supervised.Id,
+            Strategy = "review",
+            Mode = "review",
             BaseSha = _repo.Head,
             Created = DateTimeOffset.UtcNow,
             Contract = contract,
         });
 
-        var outcome = await Run(contract, policy, executor, Strategy.Supervised, new FakeArchitect("unused"));
+        var outcome = await Run(contract, policy, executor, ExecutionMode.Review, new FakeArchitect("unused"));
 
         // Precondition: this really is the human-decision stop, not some other failure.
         Assert.Contains("needs a human decision", outcome.Units.Single().Reason, StringComparison.Ordinal);
@@ -217,13 +226,14 @@ public sealed class DefectReproductionTests : IDisposable
         {
             RunId = "run-1",
             Task = "t",
-            Strategy = Strategy.Supervised.Id,
+            Strategy = "review",
+            Mode = "review",
             BaseSha = _repo.Head,
             Created = DateTimeOffset.UtcNow,
             Contract = contract,
         });
 
-        var paused = await Run(contract, policy, executor, Strategy.Supervised, new FakeArchitect("unused"));
+        var paused = await Run(contract, policy, executor, ExecutionMode.Review, new FakeArchitect("unused"));
         Assert.Equal(RunStatus.AwaitingDecision, paused.Status);
         Assert.Single(executor.Calls);
 
@@ -250,11 +260,11 @@ public sealed class DefectReproductionTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, "run-1"),
+            Mode = ExecutionMode.Review,
             WorkerModel = policy.Models.Worker,
-            UseGates = Strategy.Supervised.UseGates,
-            AllowEscalation = Strategy.Supervised.AllowEscalation,
-            AdaptiveSupervision = Strategy.Supervised.AdaptiveSupervision,
-            MaxAttempts = Strategy.Supervised.MaxAttempts,
+            UseGates = true,
+            AllowEscalation = true,
+            MaxAttempts = 2,
             Resume = resumeReq,
         }, null, default);
 
@@ -286,7 +296,7 @@ public sealed class DefectReproductionTests : IDisposable
         var architect = new FakeArchitect(Approve());
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Modules", Spec = "Add ten modules and update app.txt" }] };
 
-        var outcome = await Run(contract, PolicyWithGate(ReviewConfig.Always), executor, Strategy.Adaptive, architect);
+        var outcome = await Run(contract, PolicyWithGate(ReviewConfig.Always), executor, ExecutionMode.Supervise, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.NotEmpty(architect.Requests);
@@ -351,7 +361,7 @@ public sealed class DefectReproductionTests : IDisposable
             FakeExecutor.Write("DOCS.md", "docs\n"));
         var architect = new SlowArchitect(new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature fixed")), TimeSpan.FromMilliseconds(300));
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, mode: null, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var takeover = _ledger.ListAttempts("run-1").Single(a => a.Executor == "architect");
@@ -375,7 +385,7 @@ public sealed class DefectReproductionTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n"));
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "Add 'feature' to app.txt" }] };
 
-        var outcome = await Run(contract, policy, executor, Strategy.Supervised, architect: null);
+        var outcome = await Run(contract, policy, executor, ExecutionMode.Review, architect: null);
         Assert.Equal(RunStatus.Pass, outcome.Status);
 
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

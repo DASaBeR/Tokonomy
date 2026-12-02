@@ -2,6 +2,7 @@ using Spectre.Console;
 using Tokonomy.Bench;
 using Tokonomy.Cli;
 using Tokonomy.Cli.Infrastructure;
+using Tokonomy.Core.Abstractions;
 using Tokonomy.Core.Model;
 using Tokonomy.Runtime.Ledger;
 
@@ -31,6 +32,16 @@ public sealed class WorkflowTests : IDisposable
         return (exit, writer.ToString());
     }
 
+    private static Services FakeServices(IExecutor executor) => FakeServices(_ => executor);
+
+    private static Services FakeServices(Func<Tokonomy.Runtime.Executors.ExecutorSession, IExecutor> executorFactory) => new()
+    {
+        GetEnvironmentVariable = name => name == "OPENROUTER_API_KEY" ? "sk-test" : Environment.GetEnvironmentVariable(name),
+        ProviderFactory = (_, _) => new Tokonomy.E2E.Tests.FakeArchitect(
+            """{"task":"Add the feature","units":[{"id":"U1","title":"Feature","spec":"Add feature to app.txt","files":["app.txt"],"steps":["edit app.txt"]}]}"""),
+        ExecutorFactory = executorFactory,
+    };
+
     private void WriteConfig()
     {
         Directory.CreateDirectory(ConfigDir);
@@ -42,6 +53,9 @@ public sealed class WorkflowTests : IDisposable
               default: fake
             gate_execution:
               provider: host-unsafe
+            planning:
+              blueprint: false
+              critique: false
             gates:
               - {"{"} name: has-feature, cmd: {Shell.YamlArray(Shell.FileContains("app.txt", "feature"))} {"}"}
             """);
@@ -59,13 +73,13 @@ public sealed class WorkflowTests : IDisposable
     }
 
     [Fact]
-    public async Task Plan_run_report_with_strategy_1b()
+    public async Task Plan_run_report_with_solo_mode()
     {
         WriteConfig();
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nope\n"), FakeExecutor.Write("app.txt", "feature!\n"));
-        var services = new Services { ExecutorFactory = _ => executor };
+        var services = FakeServices(executor);
 
-        var (planExit, planOut) = await Cli(services, "plan", "Add the feature", "--strategy", "1b", "--config", ConfigDir);
+        var (planExit, planOut) = await Cli(services, "plan", "Add the feature", "--mode", "solo", "--config", ConfigDir);
         Assert.True(planExit == 0, planOut);
 
         var (runExit, runOut) = await Cli(services, "run", "--config", ConfigDir);
@@ -92,9 +106,9 @@ public sealed class WorkflowTests : IDisposable
     {
         WriteConfig();
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature!\n"), FakeExecutor.Write("app.txt", "feature!\n"));
-        var services = new Services { ExecutorFactory = _ => executor };
+        var services = FakeServices(executor);
 
-        var (planExit, planOut) = await Cli(services, "plan", "Add the feature", "--strategy", "1b", "--json", "--config", ConfigDir);
+        var (planExit, planOut) = await Cli(services, "plan", "Add the feature", "--mode", "solo", "--json", "--config", ConfigDir);
         Assert.True(planExit == 0, planOut);
         var planId = System.Text.Json.JsonElement.Parse(planOut).GetProperty("run_id").GetString()!;
 
@@ -138,25 +152,22 @@ public sealed class WorkflowTests : IDisposable
                       cmd: {Shell.YamlArray(Shell.FileContains("app.txt", "feature"))}
                 """);
 
-            // Strategy 2 (single shot) writes the wrong thing; 1b retries with gate feedback and succeeds.
-            var services = new Services
-            {
-                ExecutorFactory = _ => new FakeExecutor(
-                    (b, dir) => File.WriteAllText(Path.Combine(dir, "app.txt"), b.Body.Contains("Previous attempt failed", StringComparison.Ordinal) ? "feature\n" : "wrong\n")),
-            };
+            // cheap-alone (single shot) writes the wrong thing; solo retries with gate feedback and succeeds.
+            var services = FakeServices(_ => new FakeExecutor(
+                (b, dir) => File.WriteAllText(Path.Combine(dir, "app.txt"), b.Body.Contains("Previous attempt failed", StringComparison.Ordinal) ? "feature\n" : "wrong\n")));
 
-            var (exit, output) = await Cli(services, "bench", Path.Combine(benchDir, "tasks.yaml"), "--strategies", "1b,2", "--repeat", "2");
+            var (exit, output) = await Cli(services, "bench", Path.Combine(benchDir, "tasks.yaml"), "--arms", "solo,cheap-alone", "--repeat", "2");
 
             Assert.True(exit == 0, output);
-            Assert.True(output.Contains("| 1b | 2 | 2 | 100%", StringComparison.Ordinal), output);
-            Assert.True(output.Contains("| 2 | 2 | 0 | 0%", StringComparison.Ordinal), output);
+            Assert.True(output.Contains("| solo | 2 | 2 | 100%", StringComparison.Ordinal), output);
+            Assert.True(output.Contains("| cheap-alone | 2 | 0 | 0%", StringComparison.Ordinal), output);
 
             using var ledger = new SqliteLedger(Path.Combine(ConfigDir, "ledger.db"));
             var benchFile = Directory.GetFiles(Path.Combine(ConfigDir, "runs"), "bench-*.md").Single();
             var benchId = Path.GetFileNameWithoutExtension(benchFile);
             var results = ledger.ListBenchResults(benchId);
             Assert.Equal(4, results.Count);
-            Assert.All(results.Where(r => r.Strategy == "2"), r => Assert.False(r.Accepted));
+            Assert.All(results.Where(r => r.Strategy == "cheap-alone"), r => Assert.False(r.Accepted));
         }
         finally
         {
@@ -183,9 +194,9 @@ public sealed class WorkflowTests : IDisposable
             """);
         try
         {
-            // Strategy 1b uses the strong model as worker; strategy 2 uses the cheap one: cover both overrides.
-            var strategy = flag == "--strong" ? "1b" : "2";
-            var (exit, output) = await Cli(new Services(), "bench", tasksFile, "--strategies", strategy, "--repeat", "1", flag, model, "--max-usd", "1");
+            // solo uses the strong model as worker; cheap-alone uses the cheap one: cover both overrides.
+            var arm = flag == "--strong" ? "solo" : "cheap-alone";
+            var (exit, output) = await Cli(new Services(), "bench", tasksFile, "--arms", arm, "--repeat", "1", flag, model, "--max-usd", "1");
 
             Assert.Equal(3, exit);
             Assert.Contains("No price in prices.yaml for: unpriced-model", output.ReplaceLineEndings(" ").Replace("  ", " "), StringComparison.Ordinal);

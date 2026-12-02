@@ -1,5 +1,6 @@
 using Tokonomy.Core.Abstractions;
 using Tokonomy.Core.Config;
+using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Runtime.Config;
 using Tokonomy.Runtime.Executors;
@@ -14,7 +15,7 @@ namespace Tokonomy.Bench;
 
 public sealed record BenchOptions
 {
-    public required IReadOnlyList<Strategy> Strategies { get; init; }
+    public required IReadOnlyList<BenchArm> Arms { get; init; }
     public int Repeat { get; init; } = 3;
     public IReadOnlyCollection<string>? TaskFilter { get; init; }
 
@@ -25,7 +26,7 @@ public sealed record BenchOptions
     public decimal? MaxUsd { get; init; }
 
     /// <summary>
-    /// Paired design: every strategy that uses an architect plan executes the SAME plan for a given task and repeat
+    /// Paired design: every arm that uses an architect plan executes the SAME plan for a given task and repeat
     /// (made once, by the first such trial), so differences come from execution, not from planner variance. The
     /// planning cost is charged to every trial that uses the plan, as each would have had to plan on its own.
     /// </summary>
@@ -33,13 +34,13 @@ public sealed record BenchOptions
 
     /// <summary>
     /// After each trial, an independent architect call judges the final diff against the task alone (not the plan),
-    /// identically for every strategy. Recorded as an event, never charged to the trial.
+    /// identically for every arm. Recorded as an event, never charged to the trial.
     /// </summary>
     public bool Judge { get; init; }
 
     /// <summary>
     /// Shuffles the trial order with this seed (recorded in the manifest, with the resulting order), so arms are not run in
-    /// blocks: time-of-day, quota and provider drift then do not line up with one strategy. Null keeps task, strategy, repeat order.
+    /// blocks: time-of-day, quota and provider drift then do not line up with one arm. Null keeps task, arm, repeat order.
     /// </summary>
     public int? Seed { get; init; }
 
@@ -64,7 +65,7 @@ public sealed record BenchOptions
 
 public interface IBenchObserver
 {
-    void TrialStarted(BenchTask task, Strategy strategy, int repeat, int index, int total) { }
+    void TrialStarted(BenchTask task, BenchArm arm, int repeat, int index, int total) { }
     void TrialFinished(BenchResultRecord result) { }
     void Stopped(string reason, int skippedTrials) { }
 }
@@ -73,7 +74,7 @@ public interface IBenchObserver
 public sealed record BenchJudge(string Name, IProvider Provider, string Model, bool Metered = false);
 
 /// <summary>
-/// Runs every (task, strategy, repeat) trial in a fresh clone, then judges the result branch with the task's
+/// Runs every (task, arm, repeat) trial in a fresh clone, then judges the result branch with the task's
 /// hidden acceptance check. Acceptance, not the supervisor's verdict, defines success.
 /// </summary>
 public sealed class BenchRunner(
@@ -99,7 +100,7 @@ public sealed class BenchRunner(
         ArgumentNullException.ThrowIfNull(options);
         var benchId = "bench-" + RunArtifacts.NewRunId(_clock.UtcNow);
         var tasks = taskset.Tasks.Where(t => options.TaskFilter is null || options.TaskFilter.Contains(t.Id)).ToList();
-        var trials = (from task in tasks from strategy in options.Strategies from r in Enumerable.Range(1, options.Repeat) select (task, strategy, r)).ToList();
+        var trials = (from task in tasks from arm in options.Arms from r in Enumerable.Range(1, options.Repeat) select (task, arm, r)).ToList();
         if (options.Seed is { } seed)
         {
             Shuffle(trials, seed);
@@ -111,7 +112,7 @@ public sealed class BenchRunner(
         }
 
         var cacheRoot = Path.Combine(Path.GetTempPath(), "tokonomy", "bench-cache");
-        WriteManifest(benchId, taskset, config, options, tasks, trials.Select(t => $"{t.task.Id}/{t.strategy.Id}/{t.r}").ToList());
+        WriteManifest(benchId, taskset, config, options, tasks, trials.Select(t => $"{t.task.Id}/{t.arm.Id}/{t.r}").ToList());
         var plans = new Dictionary<(string Task, int Repeat), (PlannedTask Planned, string RunId)>();
 
         decimal spent = 0;
@@ -134,10 +135,10 @@ public sealed class BenchRunner(
                 break;
             }
 
-            var (task, strategy, repeat) = trials[i];
+            var (task, arm, repeat) = trials[i];
             var trialCap = remaining is { } r ? Math.Min(config.Policy.Budget.MaxUsdPerTask, r) : config.Policy.Budget.MaxUsdPerTask;
-            observer?.TrialStarted(task, strategy, repeat, i + 1, trials.Count);
-            var result = await RunTrialAsync(benchId, taskset, task, strategy, repeat, config, trialCap, prices, upstreamKey, cacheRoot,
+            observer?.TrialStarted(task, arm, repeat, i + 1, trials.Count);
+            var result = await RunTrialAsync(benchId, taskset, task, arm, repeat, config, trialCap, prices, upstreamKey, cacheRoot,
                 options.SharePlans ? plans : null, options.Judge, options.MaxJudgeUsd, ct);
             ledger.RecordBenchResult(result);
             spent += result.Usd;
@@ -182,6 +183,10 @@ public sealed class BenchRunner(
         Supervision = policy.Supervision,
         Review = policy.Review,
         Isolation = policy.Isolation,
+        Decisions = policy.Decisions,
+        Reports = policy.Reports,
+        DefaultMode = policy.DefaultMode,
+        ExtraTests = policy.ExtraTests,
         GateExecution = policy.GateExecution,
         Budget = new BudgetConfig
         {
@@ -193,7 +198,7 @@ public sealed class BenchRunner(
     };
 
     private async Task<BenchResultRecord> RunTrialAsync(
-        string benchId, Taskset taskset, BenchTask task, Strategy strategy, int repeat, TokonomyConfig config, decimal trialCap,
+        string benchId, Taskset taskset, BenchTask task, BenchArm arm, int repeat, TokonomyConfig config, decimal trialCap,
         PriceTable prices, string? upstreamKey, string cacheRoot,
         Dictionary<(string Task, int Repeat), (PlannedTask Planned, string RunId)>? plans, bool judge, decimal? maxJudgeUsd, CancellationToken ct)
     {
@@ -210,7 +215,8 @@ public sealed class BenchRunner(
         ledger.StartRun(new RunRecord
         {
             Id = runId,
-            Strategy = strategy.Id,
+            Strategy = arm.Id,
+            Mode = arm.Mode?.ToWire(),
             TaskId = task.Id,
             Repo = task.Repo,
             Status = RunStatus.Planned,
@@ -232,7 +238,7 @@ public sealed class BenchRunner(
             var baseSha = await _git.ResolveAsync(clone, task.Base, ct);
 
             PlannedTask planned;
-            if (plans is not null && strategy.UsesArchitectPlan && plans.TryGetValue((task.Id, repeat), out var shared))
+            if (plans is not null && arm.UsesArchitectPlan && plans.TryGetValue((task.Id, repeat), out var shared))
             {
                 planned = shared.Planned;
                 sharedPlanUsd = planned.ArchitectUsd;
@@ -241,9 +247,9 @@ public sealed class BenchRunner(
             }
             else
             {
-                planned = await TaskPlanning.PlanAsync(strategy, task.Prompt, clone, baseSha, runId, provider, policy.Models.Architect, ledger, _git, ct, policy.Acceptance,
+                planned = await TaskPlanning.PlanAsync(arm.UsesArchitectPlan, task.Prompt, clone, baseSha, runId, provider, policy.Models.Architect, ledger, _git, ct, policy.Acceptance,
                     policy: policy);
-                if (plans is not null && strategy.UsesArchitectPlan)
+                if (plans is not null && arm.UsesArchitectPlan)
                 {
                     plans[(task.Id, repeat)] = (planned, runId);
                 }
@@ -254,15 +260,22 @@ public sealed class BenchRunner(
             {
                 RunId = runId,
                 Task = task.Prompt,
-                Strategy = strategy.Id,
+                Strategy = arm.Id,
+                Mode = arm.Mode?.ToWire(),
                 BaseSha = baseSha,
                 Created = started,
                 Contract = planned.Contract,
-                Readiness = strategy.UsesArchitectPlan ? planned.Assessment.Readiness : null,
+                Readiness = arm.UsesArchitectPlan ? planned.Assessment.Readiness : null,
                 Issues = planned.Assessment.Issues.Select(i => i.ToString()).ToList(),
             });
 
-            var orchestrator = new RunOrchestrator(runner, ledger, supervisor, executorFactory, _clock, strategy.AllowEscalation ? provider : null);
+            var executorName = policy.Executors.For(arm.WorkerIsStrong);
+            var strongExecutorName = policy.Executors.For(strongModelDoesTheWork: true);
+            config.Executors.Executors.TryGetValue(strongExecutorName, out var strongExecutor);
+            var orchestrator = new RunOrchestrator(
+                runner, ledger, supervisor, executorFactory, _clock,
+                arm.AllowEscalation ? provider : null,
+                decisionGate: new PolicyDecisionGate(policy.Decisions));
             var outcome = await orchestrator.RunAsync(new RunRequest
             {
                 RunId = runId,
@@ -270,15 +283,17 @@ public sealed class BenchRunner(
                 RepoRoot = clone,
                 BaseSha = baseSha,
                 Policy = policy,
-                ExecutorName = policy.Executors.For(strategy.WorkerIsStrong),
-                Executor = config.Executors.Executors[policy.Executors.For(strategy.WorkerIsStrong)],
+                ExecutorName = executorName,
+                Executor = config.Executors.Executors[executorName],
+                StrongExecutorName = strongExecutorName,
+                StrongExecutor = strongExecutor,
+                Mode = arm.Mode,
                 Artifacts = artifacts,
-                WorkerModel = strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
-                UseGates = strategy.UseGates,
-                AllowEscalation = strategy.AllowEscalation,
-                AdaptiveSupervision = strategy.AdaptiveSupervision,
-                RawPrompt = strategy.RawPrompt,
-                MaxAttempts = strategy.MaxAttempts,
+                WorkerModel = arm.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
+                UseGates = arm.UseGates,
+                AllowEscalation = arm.AllowEscalation,
+                RawPrompt = arm.RawPrompt,
+                MaxAttempts = arm.MaxAttempts,
                 Prices = prices,
                 UpstreamKey = upstreamKey,
                 AlreadySpentUsd = planned.ArchitectUsd,
@@ -310,7 +325,7 @@ public sealed class BenchRunner(
         {
             BenchId = benchId,
             TaskId = task.Id,
-            Strategy = strategy.Id,
+            Strategy = arm.Id,
             Repeat = repeat,
             RunId = runId,
             RunStatus = status,
@@ -502,7 +517,7 @@ public sealed class BenchRunner(
             return new JudgeResult(j.Name, j.Model, "Unavailable", $"{reason}; judge skipped", [], 0, 0, Seconds(), chunkPlan.UnreviewedAll(reason));
         }
 
-        var singleContract = Strategy.SingleUnit(task.Prompt);
+        var singleContract = Contract.SingleUnit(task.Prompt);
         if (chunkPlan.Chunks.Count <= 1 && chunkPlan.PreExcluded.Count == 0)
         {
             try
@@ -602,7 +617,7 @@ public sealed class BenchRunner(
             started = _clock.UtcNow,
             taskset = taskset.BaseDirectory,
             tasks = tasks.Select(t => new { t.Id, t.Repo, prompt_sha = Sha(t.Prompt), acceptance = t.Acceptance.Files }),
-            strategies = options.Strategies.Select(s => new { s.Id, s.Description }),
+            arms = options.Arms.Select(a => new { a.Id, a.Description, mode = a.Mode?.ToWire() }),
             options.Repeat,
             trials = trialOrder.Count,
             seed = options.Seed,

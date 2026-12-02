@@ -1,3 +1,4 @@
+using Tokonomy.Bench;
 using Tokonomy.Core.Config;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Supervision;
@@ -44,9 +45,20 @@ public sealed class OrchestratorTests : IDisposable
         Rules = [new Rule("R1", "keep it small")],
     };
 
-    private async Task<RunOutcome> Run(Contract contract, Policy policy, FakeExecutor executor, Strategy strategy, string runId = "run-1", Tokonomy.Llm.Providers.PriceTable? prices = null)
+    private async Task<RunOutcome> Run(
+        Contract contract,
+        Policy policy,
+        FakeExecutor executor,
+        string strategyId = "4",
+        string runId = "run-1",
+        Tokonomy.Llm.Providers.PriceTable? prices = null,
+        bool workerIsStrong = false,
+        bool useGates = true,
+        bool allowEscalation = true,
+        int? maxAttempts = null,
+        bool rawPrompt = false)
     {
-        _ledger.StartRun(new RunRecord { Id = runId, Strategy = strategy.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = runId, Strategy = strategyId, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -58,30 +70,32 @@ public sealed class OrchestratorTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, runId),
-            WorkerModel = strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
-            UseGates = strategy.UseGates,
-            AllowEscalation = strategy.AllowEscalation,
-            MaxAttempts = strategy.MaxAttempts,
-            RawPrompt = strategy.RawPrompt,
+            WorkerModel = workerIsStrong ? policy.Models.Architect : policy.Models.Worker,
+            UseGates = useGates,
+            AllowEscalation = allowEscalation,
+            MaxAttempts = maxAttempts,
+            RawPrompt = rawPrompt,
             Prices = prices ?? Tokonomy.Llm.Providers.PriceTable.Empty,
         }, null, default);
     }
 
     [Fact]
-    public async Task Direct_strategy_sends_the_raw_task_with_no_brief_no_gates_and_the_strong_model()
+    public async Task Direct_arm_sends_the_raw_task_with_no_brief_no_gates_and_the_strong_model()
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "direct\n"));
+        var arm = BenchArm.Direct;
 
-        var outcome = await Run(Strategy.SingleUnit("Add a feature to app.txt"), PolicyWithGate(), executor, Strategy.Direct);
+        var outcome = await Run(Contract.SingleUnit("Add a feature to app.txt"), PolicyWithGate(), executor, arm.Id,
+            workerIsStrong: arm.WorkerIsStrong, useGates: arm.UseGates, allowEscalation: arm.AllowEscalation, maxAttempts: arm.MaxAttempts, rawPrompt: arm.RawPrompt);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var (brief, model) = Assert.Single(executor.Calls);
         Assert.Equal("strong", model);
         Assert.Equal("Add a feature to app.txt", brief.Prompt);
         Assert.Equal("", brief.Body);
-        Assert.False(Strategy.Direct.UsesArchitectPlan || Strategy.Direct.UseGates || Strategy.Direct.AllowEscalation);
-        Assert.Equal(1, Strategy.Direct.MaxAttempts);
-        Assert.Same(Strategy.Direct, Strategy.Parse("direct"));
+        Assert.False(arm.UsesArchitectPlan || arm.UseGates || arm.AllowEscalation);
+        Assert.Equal(1, arm.MaxAttempts);
+        Assert.Same(BenchArm.Direct, BenchArm.Parse("direct"));
     }
 
     [Fact]
@@ -97,7 +111,7 @@ public sealed class OrchestratorTests : IDisposable
         });
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "Add 'feature' to app.txt" }] };
 
-        var outcome = await Run(contract, PolicyWithGate(), executor, Strategy.Supervised, prices: prices);
+        var outcome = await Run(contract, PolicyWithGate(), executor, prices: prices);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var run = _ledger.GetRun("run-1")!;
@@ -118,7 +132,7 @@ public sealed class OrchestratorTests : IDisposable
         });
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "Add 'feature' to app.txt" }] };
 
-        await Run(contract, PolicyWithGate(), executor, Strategy.Supervised, prices: prices);
+        await Run(contract, PolicyWithGate(), executor, prices: prices);
 
         // 100k fresh at $1 + 1M cached at $0.10 + 10k output at $10 per million = 0.1 + 0.1 + 0.1
         Assert.Equal(0.3m, _ledger.GetRun("run-1")!.TotalUsd);
@@ -137,7 +151,7 @@ public sealed class OrchestratorTests : IDisposable
             Units = [new WorkUnit { Id = "U1", Title = "Feature", Spec = "Add 'feature' to app.txt" }],
         };
 
-        var outcome = await Run(contract, PolicyWithGate(), executor, Strategy.Supervised);
+        var outcome = await Run(contract, PolicyWithGate(), executor);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var run = _ledger.GetRun("run-1")!;
@@ -153,7 +167,7 @@ public sealed class OrchestratorTests : IDisposable
             FakeExecutor.Write("app.txt", "version 2 feature\n"),    // U1 attempt 2: passes
             FakeExecutor.Write("DOCS.md", "feature docs\n"));         // U2: passes
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(["accepted", "accepted"], outcome.Units.Select(u => u.Status));
@@ -177,7 +191,7 @@ public sealed class OrchestratorTests : IDisposable
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "still wrong\n"));
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Equal(2, executor.Calls.Count);
@@ -193,24 +207,25 @@ public sealed class OrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature\n"));
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "F", Spec = "s" }] };
 
-        var outcome = await Run(contract, policy, executor, Strategy.Supervised);
+        var outcome = await Run(contract, policy, executor);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
     }
 
     [Fact]
-    public async Task Single_shot_strategy_ignores_gates_and_uses_strong_model()
+    public async Task Single_shot_arm_ignores_gates_and_uses_strong_model()
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nothing\n"));
 
-        var outcome = await Run(Strategy.SingleUnit("do it"), PolicyWithGate(), executor, Strategy.StrongOnly);
+        var outcome = await Run(Contract.SingleUnit("do it"), PolicyWithGate(), executor, "direct",
+            workerIsStrong: true, useGates: false, allowEscalation: false, maxAttempts: 1, rawPrompt: true);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal("strong", Assert.Single(executor.Calls).Model);
     }
 
     [Fact]
-    public async Task Protected_path_fails_when_strategy_has_no_architect()
+    public async Task Protected_path_fails_when_run_has_no_escalation()
     {
         var policy = PolicyWithGate();
         policy.Escalation.ProtectedPaths = ["secrets/**"];
@@ -221,7 +236,8 @@ public sealed class OrchestratorTests : IDisposable
             File.WriteAllText(Path.Combine(dir, "app.txt"), "feature\n");
         });
 
-        var outcome = await Run(Strategy.SingleUnit("t"), policy, executor, Strategy.StrongWithGates);
+        var outcome = await Run(Contract.SingleUnit("t"), policy, executor, "strong-gates",
+            workerIsStrong: true, useGates: true, allowEscalation: false);
 
         Assert.Equal(RunStatus.AwaitingDecision, outcome.Status);
         Assert.Contains("needs a human decision", outcome.Error, StringComparison.Ordinal);

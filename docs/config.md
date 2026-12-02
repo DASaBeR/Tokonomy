@@ -54,7 +54,7 @@ escalation:
   worker_timeout_seconds: 1200
   final_review: false                  # one advisory architect review of the combined diff after every unit passed
 
-planning:                      # every strategy with an architect plan (3, 4, 5)
+planning:                      # architect planning (solo, review, supervise)
   blueprint: true              # analysis, architecture, decisions (ADRs), detailed units; false: the original short contract
   critique: true               # a separate architect call critiques the plan before you see it
   max_revision_rounds: 1       # 0-3 revisions after the quality check or the critique
@@ -62,16 +62,16 @@ planning:                      # every strategy with an architect plan (3, 4, 5)
   max_inspect_files: 12
   max_context_chars: 60000     # repository context sent to the architect
 
-supervision:                   # strategy 5 only
+supervision:                   # supervise mode settings
   max_interventions_per_unit: 2
   max_interventions_per_run: 6
-  early_on_repeated_failure: true      # call the architect when the same failure repeats, before retries run out
-  resume_after_failed_takeover: true   # reset the unit and let the worker resume instead of failing the run
-  max_splits_per_run: 2                # oversized units the architect may split
+  early_on_repeated_failure: true      # retained in schema; supervise retries once then escalates to takeover
+  resume_after_failed_takeover: true   # reset the unit and let the user decide / retry cleanly
+  max_splits_per_run: 2                # oversized units the architect may split in supervise mode
   max_plan_revisions: 20
-  worker_reports: true                 # ask the worker for tokonomy-report.json and act on blockers
+  worker_reports: true                 # retained in schema; ignored by solo, review, and supervise
 
-review:                        # strategy 5 only: architectural review of units whose gates passed
+review:                        # supervise mode: architectural review of units whose gates passed
   mode: risk                   # off | risk | always
   max_change_requests_per_unit: 1
   on_unavailable: accept       # accept (on the gates, with a warning) | fail
@@ -93,7 +93,7 @@ isolation:
   worker_read_allow: []                # git-ignored paths or globs workers may read in the live workspace (off by default)
 
 gate_execution:                # REQUIRED when there are gates or prepare steps; see "Gate execution"
-  provider: windows-sandbox    # windows-sandbox | host-unsafe
+  provider: windows-sandbox    # docker | podman | windows-sandbox | host-unsafe
   network_policy: none         # gates: none | full
   prepare_network: full        # prepare steps: none | full
 
@@ -120,46 +120,44 @@ Checked in order after every attempt; the first match decides.
 |---|---|---|
 | 1 | The worker used a different model than requested | Fail (never retried or taken over) |
 | 2 | Workspace violation (links, `.git` tampering, a replaced managed file) | Fail (nothing from the attempt is trusted) |
-| 3 | Diff larger than `max_diff_lines` and **not** verified by passing gates | Split (strategy 5 splits the unit; other strategies fail it). A large diff every gate accepted is kept |
-| 4 | Diff touches `.tokonomy/**` or a `protected_paths` glob | Takeover (a human decision: the run stops) |
-| 5 | New dependency (not listed in `allowed_dependencies`) and `review_on_new_dependency` | Takeover (a human decision, so the run stops and names the packages) |
-| 6 | Worker timed out | Takeover |
-| 7 | The worker run faulted (crash, error status, denied tool call) | Retry, or Takeover at the limit; a faulted run is never accepted |
-| 8 | No changes | Retry, or Takeover at the limit |
-| 9 | A gate has new failures | Retry with gate output as feedback, or Takeover at the limit |
+| 3 | Diff larger than `max_diff_lines` and **not** verified by passing gates | Split (`supervise` mode splits the unit up to `max_splits_per_run`; `solo` and `review` raise a unit failure). A large diff every gate accepted is kept |
+| 4 | Diff touches `.tokonomy/**` or a `protected_paths` glob | Human decision (pauses or stops according to policy) |
+| 5 | New dependency (not listed in `allowed_dependencies`) and `review_on_new_dependency` | Human decision (pauses or stops and names the packages) |
+| 6 | Worker timed out | Retry / escalate (`supervise` takeover or `review` / `solo` failure decision) |
+| 7 | The worker run faulted (crash, error status, denied tool call) | Retry, or escalate at the limit; a faulted run is never accepted |
+| 8 | No changes | Retry, or escalate at the limit |
+| 9 | A gate has new failures | Retry with gate output as feedback, or escalate at the limit |
 | 10 | Otherwise | Accept: the unit is committed on `tokonomy/<run-id>` |
 
-"The limit" is `max_retries_per_unit` attempts since the last architect correction (strategy 5 opens a new retry window
-when the architect sends the worker back with corrected instructions).
+"The limit" is `max_retries_per_unit` attempts in `solo` and `review`, or the shared two-failure threshold before takeover in `supervise` mode (counting both gate failures and blocking review change requests).
 
 The worker's exit code and self-report are ignored; only the git diff and gates count.
 
-### Architect takeover (strategy 4)
+### Architect takeover (`supervise` mode and escalation)
 
-When a unit keeps failing its gates (rule 6), the worker makes no changes, or it times out, the strong model steps in once per unit (`escalation.max_takeovers_per_unit`, 0 turns it off):
+When a unit fails repeatedly in `supervise` mode (or when a human/policy approves strong-model escalation after repeated failures in `solo` or `review`), the strong model steps in once per unit:
 
-1. It is **not** an agent. It receives the contract and rules, the unit spec, the worker's diff, the failure output and the current text of the touched files, and answers with **search/replace edits** for the failing section only. (Search/replace applied cleanly 5/5 times on real failures; unified diffs 4/5.)
-2. The edits are applied all-or-nothing: each SEARCH must match exactly once (a second try ignores trailing whitespace and line endings), paths cannot leave the worktree or touch `.git` / `.tokonomy`. If an edit cannot be applied the architect is asked once more with the error.
-3. The **full gate suite re-runs**. If it passes, the unit is committed (`[architect takeover]`); if not, the unit fails and the worktree is reset.
+1. It receives the contract and rules, the unit spec, the diff, the failure output and the current text of the touched files, and answers with **search/replace edits** for the failing section only.
+2. The edits are applied all-or-nothing: each SEARCH must match exactly once (a second try ignores trailing whitespace and line endings), paths cannot leave the workspace or touch `.git` / `.tokonomy`. If an edit cannot be applied the architect is asked once more with the error.
+3. The **full gate suite re-runs**. If it passes, the unit is committed (`[architect takeover]`); if not, `supervise` raises the human failure decision menu (`skip`, `try strong once more`, `retry`, `stop`).
 4. What the architect wrote becomes a **locked region**: later units fail the `locked_regions` check if those lines change, and the worker gets the lock in its retry feedback.
 5. `handoff.yaml` is written to `.tokonomy/runs/<run-id>/` (the architect's summary, why the worker failed, the locks, the next unit) and the next workers' briefs include it. Every worker starts a fresh session.
 
 Takeover cost is counted in the ledger as architect spend and against the budget caps.
 
-**Not handled by takeover:** a diff that touches a protected path or adds a dependency is a human decision, so the unit fails with a message saying so. An unverified oversized diff (rule 3) fails in strategy 4; strategy 5 splits the unit instead.
+**Not handled by takeover:** a diff that touches a protected path or adds a dependency always requires a human decision. An unverified oversized diff (rule 3) splits only in `supervise` mode.
 
-### Adaptive supervision (strategy 5)
+### Execution modes (`solo`, `review`, `supervise`)
 
-Strategy 5 (opt-in: `--strategy 5`; `build` and `plan` default to 4) adds worker reports, architect interventions at three levels
-(instruction correction, guided correction, takeover), plan revisions with lessons that reach later units, splitting of
-oversized units, recovery after a failed takeover and a risk-based architectural review of each unit. Its knobs are the
-`supervision` and `review` sections above. How it works, what is validated and what is recorded:
-[adaptive-supervision.md](adaptive-supervision.md).
+Choose per run with `tokonomy plan "<task>" --mode solo|review|supervise` or `tokonomy run --mode ...`, or set `default_mode` in `policy.yaml`:
+
+- `solo`: Strong executor runs every unit directly against gates (no cheap worker).
+- `review` *(default)*: Architect plans, cheap worker builds each unit against gates, strong model emits non-blocking per-unit comments (injected into the next unit's brief) and offers an optional end-of-run bug-fix pass when confirmed bugs are found.
+- `supervise`: Architect plans, cheap worker builds, blocking architectural review (`review.mode`), architect-written extra edge-case tests (`extra_tests`), oversized-unit splitting, and architect takeover on repeated failure. See [adaptive-supervision.md](adaptive-supervision.md).
 
 ### Crash recovery
 
-An interrupted run (crash, closed terminal, Ctrl+C) continues with `tokonomy run --resume <run-id>`, for every
-strategy. What is checked, kept and refused: [recovery.md](recovery.md).
+An interrupted run (crash, closed terminal, Ctrl+C) continues with `tokonomy run --resume <run-id>`, across every mode (`solo`, `review`, `supervise`). What is checked, kept and refused: [recovery.md](recovery.md).
 
 ### Gates
 
@@ -258,7 +256,7 @@ Placeholders in `cmd`, `model_args`, `env` and `files`:
 | Placeholder | Value |
 |---|---|
 | `{prompt}` | Short fixed instruction pointing at the brief file |
-| `{model}` | Worker model (the architect model for strategies 1 and 1b) |
+| `{model}` | Worker model (architect model in `solo` mode or `direct` baseline) |
 | `{workdir}` | Worktree path |
 | `{proxy_url}` | Metering proxy, OpenAI-style base ending in `/v1` |
 | `{proxy_root}` | Metering proxy origin, for clients that append `/v1/...` (e.g. `ANTHROPIC_BASE_URL`) |

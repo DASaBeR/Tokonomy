@@ -366,13 +366,13 @@ public sealed class LiveWorkflowTests(ITestOutputHelper output) : IDisposable
         var ledger = new SqliteLedger(Path.Combine(config, "ledger.db"));
         var runId = RunArtifacts.NewRunId(DateTimeOffset.UtcNow);
         var baseSha = await git.HeadAsync(repo, default);
-        ledger.StartRun(new RunRecord { Id = runId, Strategy = Strategy.Supervised.Id, TaskId = "fix-add", Repo = repo, BaseSha = baseSha, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        ledger.StartRun(new RunRecord { Id = runId, Strategy = "supervise", Mode = "supervise", TaskId = "fix-add", Repo = repo, BaseSha = baseSha, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
 
         IProvider architect = new ClaudeCliProvider(runner, "claude", TimeSpan.FromMinutes(5));
         const string task = "Fix the bug in calc.py: add(a, b) must return the sum of a and b. The existing tests in test_calc.py describe the expected behaviour and must pass. Make no other changes.";
 
         output.WriteLine($"[plan] architect {Live.ArchitectModel}");
-        var planned = await TaskPlanning.PlanAsync(Strategy.Supervised, task, repo, baseSha, runId, architect, Live.ArchitectModel, ledger, git, default);
+        var planned = await TaskPlanning.PlanAsync(true, task, repo, baseSha, runId, architect, Live.ArchitectModel, ledger, git, default);
         foreach (var unit in planned.Contract.Units)
         {
             output.WriteLine($"[plan] {unit.Id} {unit.Title} files=[{string.Join(", ", unit.Files)}]");

@@ -74,12 +74,13 @@ public sealed class ProcessCrashTests : IDisposable
         Tokonomy.Runtime.Executors.ConsentsStore.RecordHostGateConsent(Config, "crash test host-unsafe");
 
         using var ledger = new SqliteLedger(Path.Combine(Config, "ledger.db"));
-        ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "4", TaskId = "t", Repo = _repo.Path, BaseSha = _repo.Head, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "solo", Mode = "solo", TaskId = "t", Repo = _repo.Path, BaseSha = _repo.Head, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         new RunArtifacts(Config, "run-1").SavePlan(new PlanFile
         {
             RunId = "run-1",
             Task = "feature v2 with docs",
-            Strategy = "4",
+            Strategy = "solo",
+            Mode = "solo",
             BaseSha = _repo.Head,
             Created = DateTimeOffset.UtcNow,
             Contract = new Contract

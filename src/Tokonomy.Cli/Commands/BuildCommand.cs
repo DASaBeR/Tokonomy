@@ -27,6 +27,9 @@ public sealed class BuildSettings : CommonSettings
     [Description("Execution mode: solo, review (default), or supervise.")]
     public string? Mode { get; init; }
 
+    [CommandOption("-s|--strategy <ID>", IsHidden = true)]
+    public string? Strategy { get; init; }
+
     [CommandOption("--extra-tests <POLICY>")]
     [Description("Extra edge-case tests in supervise mode: every_unit, risky_units, or none.")]
     public string? ExtraTests { get; init; }
@@ -56,6 +59,12 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
 {
     public override async Task<int> ExecuteAsync(CommandContext context, BuildSettings settings, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(settings.Strategy))
+        {
+            Output.Error(console, "--strategy has been removed; use --mode (solo, review, or supervise).");
+            return ExitCodes.Usage;
+        }
+
         if (string.IsNullOrWhiteSpace(settings.Task) && !Ui.IsInteractive(console))
         {
             Output.Error(console, "Tell me what to build, e.g. tokonomy build \"a landing page for a SaaS product\".");

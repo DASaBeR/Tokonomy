@@ -8,24 +8,20 @@
   </a>
 </p>
 
-# Adaptive planning and supervision (strategy 5)
+# Adaptive planning and supervision (legacy strategy 5 -> `supervise` mode)
 
-Strategy 5 is strategy 4 (architect plan + cheap worker + gates + takeover) with the strong model kept in charge of
-the engineering for the whole run, not only at planning time:
+> **Historical note:** Legacy `--strategy 1..5` was removed in favor of three execution modes: `solo`, `review` (default), and `supervise`. This document originally described strategy 5. Today's **`supervise` mode** keeps oversized-unit decomposition, pre-commit blocking review (`risk` or `always`), shared retries + architect takeover, and optional architect-written extra edge-case tests, while dropping mid-run plan mutation (`plan_updates` / `WorkerReport`-driven supervision). Use `tokonomy plan "<task>" --mode supervise` and `tokonomy run` (or `tokonomy bench --arms solo,review,supervise`). Historical benchmark reports in `docs/benchmarks/` and `benchmarks/project-scale/` remain untouched under their original conditions.
+
+Originally, strategy 5 extended strategy 4 (architect plan + cheap worker + gates + takeover) by keeping the strong model in charge of the engineering across the run:
 
 - **Plan**: the architect reads the repository, writes an engineering *blueprint* (analysis, architecture, decisions,
   detailed units), and the plan is checked deterministically and critiqued before you see it.
-- **Execute**: the worker gets a precise brief compiled from the *current* plan revision, with clear autonomy limits,
-  and reports blockers in a structured file instead of guessing.
-- **Supervise**: deterministic triggers call the architect to diagnose a problem and pick an intervention level
-  (instruction correction, guided correction, takeover). It can revise the remaining plan and record lessons that later
-  units inherit. A failed takeover no longer ends the run when recovery is safe.
-- **Review**: units whose gates passed are reviewed for architectural compliance when their risk warrants it.
+- **Execute**: the worker gets a precise brief compiled from the *current* plan, with clear autonomy limits. In historical strategy 5, workers could also emit structured `tokonomy-report.json` blocker reports.
+- **Supervise**: deterministic triggers (oversized unit diff, repeated gate failures, review findings) engage the architect to split oversized units, request changes, or take over. In historical strategy 5, an additional intervention loop could modify remaining units (`plan_updates`) and record lessons; that mid-run replanning loop is no longer active in `supervise` mode.
+- **Review**: units whose gates passed are reviewed before commit when their risk (or `review.mode: always`) warrants it.
 
 Everything a model produces is validated by code before it has any effect, gates still decide acceptance, and every
-architect call is budgeted and recorded. Strategy 5 is opt-in: `tokonomy build` and `tokonomy plan` use strategy 4
-by default; select 5 with `tokonomy plan --strategy 5 "<task>"` then `tokonomy run`, or `bench --strategies 4,5`. Whether strategy 5 is *better* is a benchmark question, not a claim (see
-[Benchmarking](benchmarking.md)).
+architect call is budgeted and recorded. For current usage, select modes with `--mode solo|review|supervise` and compare arms with `tokonomy bench --arms solo,review,supervise,direct,cheap-alone` (see [Benchmarking](benchmarking.md)).
 
 ## Where each responsibility lives
 
@@ -149,7 +145,7 @@ It states the worker's autonomy: it may choose local names, follow local convent
 implementation choices; it must not redesign, change contracts, add dependencies, touch files outside the unit,
 change requirements or silently switch approach.
 
-In strategy 5 the worker is asked to write **`tokonomy-report.json`** at the repository root:
+In historical strategy 5, the worker was asked to write **`tokonomy-report.json`** at the repository root:
 
 ```json
 {"status": "blocked", "reason": "missing_interface", "description": "The expected interface does not exist.",
@@ -196,71 +192,49 @@ atomic revisions, so a rejected plan change never loses the lessons. Then:
 | 3 takeover | As L2, but a pass is committed as `[architect takeover]` and the edit becomes a locked region. A failure resets the unit to its verified start and, if `supervision.resume_after_failed_takeover` and the caps allow, the worker resumes with the findings. |
 | human decision | The unit stops with the architect's question; the worktree is reset. |
 
-If the architect cannot be reached or its reply is unusable, the deterministic path continues, with the classic
-takeover as the floor, so strategy 5 never rescues less than strategy 4. The same recovery applies to a classic
-takeover that fails in strategy 5.
+If the architect cannot be reached or its reply is unusable, the deterministic path continued with takeover as the floor. Today, `supervise` mode keeps oversized-unit decomposition and takeover without the mid-run L1/L2 intervention loop.
 
 **Oversized units** (`Split`) are decomposed: the architect splits the unit into 2-5 parts, the split is applied as a
-validated revision (dependencies re-pointed, the original's tests and acceptance moved to the last part), the worktree
+validated revision (dependencies re-pointed, the original's tests and acceptance moved to the last part), the workspace
 is reset to the unit start and the parts run next. A part is never split again; `supervision.max_splits_per_run` caps it.
 
 ## 5. Architectural review
 
-When a unit's gates all pass, `ReviewPolicy` decides whether the architect reviews its diff (`review.mode`):
-`off`, `always`, or `risk` (default): high-risk units, units the architect intervened on, plan deviations (unplanned or
-avoided files), reported discoveries, dependency changes, and medium-risk units with a large diff or several attempts.
+When a unit's gates all pass in `supervise` mode, `ReviewPolicy` decides whether the architect reviews its diff (`review.mode`):
+`off`, `always`, or `risk` (default): high-risk units, plan deviations (unplanned or
+avoided files), dependency changes, and medium-risk units with a large diff or several attempts.
 
 The review looks only for what gates miss: architectural compliance, responsibilities and abstraction boundaries,
 existing patterns, needless dependencies, duplicated logic, missing edge cases, API changes, performance, unrelated
 changes and plan deviations. Verdicts: `approve`, `approve_with_warnings` (accepted, findings recorded),
-`request_changes` (back to the worker with the findings, up to `review.max_change_requests_per_unit`, then to
-supervision), `blocked` (the unit fails), `human_decision_required` (stops for a human). A review never runs on a unit
+`request_changes` (back to the worker with the findings, up to `review.max_change_requests_per_unit`),
+`blocked` (the unit fails), `human_decision_required` (stops for a human). A review never runs on a unit
 whose gates failed, so approval can never override a gate. An unavailable review accepts on the gates with a warning
 unless `review.on_unavailable: fail`.
 
-### Changes the architect wrote itself
+### Changes the architect wrote itself (historical strategy 5)
 
-A unit the architect completed (L2, L3, or the classic takeover in strategy 5) has passed every gate like any other
-unit. It is reviewed again only when that is worth a call (`review.architect_changes: risk`, the default): on a
-high-risk unit, when the edit goes outside the unit's plan, or when it is large (at least twice
-`review.medium_risk_diff_lines`). That review is a separate call with a fresh context, told it did not write the change,
-and can use a different model (`review.architect_review_model`), so it is not the same conversation approving its own
-work. If it asks for changes, the worker continues from the architect's fix with the findings; if it blocks or needs a
-human, the unit stops and nothing is committed. Small fixes inside the plan are not reviewed again: the gates already
-verified them, and a second opinion from the same model adds cost more than assurance.
+In historical strategy 5, a unit the architect completed had an optional secondary review (`review.architect_changes`). In current `supervise` mode, architect takeovers re-run all gates and optional `extra_tests` before committing.
 
 ## 6. Records, costs and reports
 
-Ledger schema v3 (migrated automatically and forward-only from v2; existing rows are kept):
+Ledger schema v7 (migrated forward-only from older schemas; historical rows and legacy strategy IDs are preserved):
 
-- `llm_calls.purpose`: `planning`, `inspection`, `critique`, `revision`, `supervision`, `takeover`, `review`,
-  `decomposition`, `final_review` (rows from older builds show as `unspecified`);
-- `interventions`: trigger, level, root cause, diagnosis, action, outcome, resulting plan revision, evidence, cost;
-- `plan_revisions`: revision, source, reason, trigger, changes (full before/after values are in `plan-state.json`);
+- `llm_calls.purpose`: `planning`, `inspection`, `critique`, `revision`, `takeover`, `review`, `review_comments`, `bug_fix`, `extra_tests`, `decomposition`, `final_review` (historical strategy-5 `supervision` rows also remain readable);
+- `interventions`: recorded triggers, outcomes, and decomposition splits;
+- `plan_revisions`: revision, source, reason, trigger, changes;
 - `unit_reviews`: verdict, why it was reviewed, findings.
 
-`tokonomy report <run-id>` shows architect spend by purpose, unit statistics (accepted, without takeover, retries,
-takeovers, interventions, plan revisions, review change requests, repeated mistakes), the interventions, the
-revisions and the reviews. During a run the console shows supervision, interventions (what was found, what was done,
-the new revision), plan updates and review verdicts. All architect calls count against `budget.max_usd_per_task`; none
-is made once the budget is exhausted.
+`tokonomy report <run-id>` shows architect spend by purpose, unit statistics, interventions, revisions and reviews (legacy numeric runs render as `legacy strategy N`). During a run the console shows progress, reviews, extra tests, and takeovers. All architect calls count against `budget.max_usd_per_task`; none is made once the budget is exhausted.
 
 ## Security invariants (unchanged)
 
 The architect is never an agent with filesystem access: it sees what Tokonomy sends and answers with text. Its edits
-use the guarded applier (no links, no paths outside the worktree, no `.git` / `.tokonomy`) and in strategy 5 also may
-not touch protected paths or acceptance tests, nor add an unapproved dependency. Plan updates cannot target protected
-paths. Model-written verification commands are shown to the worker only and never executed by Tokonomy. Acceptance
-tests are restored before every gate run. Gate output and worker reports are redacted before they reach a model or a
-file.
+use the guarded applier (no links, no paths outside the workspace, no `.git` / `.tokonomy`, no protected paths or acceptance tests, nor unapproved dependencies). Acceptance tests are restored before every gate run. Gate output is redacted before it reaches a model or a file.
 
 ## Known limitations
 
 - **Crash recovery** is `tokonomy run --resume <run-id>`; see [recovery.md](recovery.md).
-- **Benchmark evidence is small.** See [benchmarking.md](benchmarking.md) for the live strategy 4 vs 5 comparison and
-  its limits; strategy 5 stays opt-in until the evidence justifies more.
-- **Reviews and supervision spend strong-model tokens.** The defaults are conservative (risk-based review, two
-  interventions per unit, six per run); tune them in `policy.yaml`.
-- **Lessons are enforced only when they have a pattern.** Other lessons are instructions in the brief.
-- The independent review of architect-written changes uses the same provider connection; a truly independent opinion
-  needs `review.architect_review_model` set to a different model.
+- **Benchmark evidence is small.** See [benchmarking.md](benchmarking.md) for current arms and historical baselines.
+- **Reviews and extra tests spend strong-model tokens.** Tune `review.mode` and `extra_tests` in `policy.yaml`.
+- The independent review of architect-written changes uses the same provider connection unless `review.architect_review_model` is set.

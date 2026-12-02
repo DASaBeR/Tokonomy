@@ -73,8 +73,8 @@ public static class TokonomyApp
             config.AddCommand<ReportCommand>("report").WithDescription("Show the cost and quality ledger.");
             config.AddCommand<DecideCommand>("decide").WithDescription("List or answer pending human decisions for paused runs.")
                 .WithExample("decide", "--list");
-            config.AddCommand<BenchCommand>("bench").WithDescription("Compare strategies on a taskset.")
-                .WithExample("bench", "tasks.yaml", "--strategies", "1,1b,2", "--repeat", "3");
+            config.AddCommand<BenchCommand>("bench").WithDescription("Compare modes and baseline arms on a taskset.")
+                .WithExample("bench", "tasks.yaml", "--arms", "solo,review,supervise,direct,cheap-alone", "--repeat", "3");
         });
 
         using var cts = new CancellationTokenSource();

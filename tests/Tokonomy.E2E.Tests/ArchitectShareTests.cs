@@ -57,8 +57,7 @@ public sealed class ArchitectShareTests : IDisposable
 
     private async Task<RunOutcome> Run(Policy policy, FakeExecutor executor, IProvider architect)
     {
-        var strategy = Strategy.Adaptive;
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = strategy.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "supervise", Mode = "supervise", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, architect: architect);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -70,11 +69,8 @@ public sealed class ArchitectShareTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, "run-1"),
+            Mode = ExecutionMode.Supervise,
             WorkerModel = policy.Models.Worker,
-            UseGates = strategy.UseGates,
-            AllowEscalation = strategy.AllowEscalation,
-            AdaptiveSupervision = strategy.AdaptiveSupervision,
-            MaxAttempts = strategy.MaxAttempts,
         }, null, default);
     }
 
@@ -124,8 +120,7 @@ public sealed class ArchitectShareTests : IDisposable
         var architect = new FakeArchitect(Approve());
         var policy = CappedPolicy(BudgetConfig.ShareStopRun);
 
-        var strategy = Strategy.Adaptive;
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = strategy.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "supervise", Mode = "supervise", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var outcome = await new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, architect: architect).RunAsync(new RunRequest
         {
             RunId = "run-1",
@@ -136,11 +131,8 @@ public sealed class ArchitectShareTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, "run-1"),
+            Mode = ExecutionMode.Supervise,
             WorkerModel = policy.Models.Worker,
-            UseGates = true,
-            AllowEscalation = true,
-            AdaptiveSupervision = true,
-            MaxAttempts = strategy.MaxAttempts,
         }, null, default);
 
         Assert.Equal(RunStatus.AbortedBudget, outcome.Status);
@@ -152,8 +144,8 @@ public sealed class ArchitectShareTests : IDisposable
     [Fact]
     public async Task A_unit_that_needs_the_architect_stops_instead_of_being_bypassed_when_the_cap_is_reached()
     {
-        // U1 passes and is reviewed (the architect now holds most tokens). U2 fails its gate twice: it needs supervision
-        // or a takeover, both refused by the cap, so U2 must not be accepted.
+        // U1 passes and is reviewed (the architect now holds most tokens). U2 fails its gate twice: it needs a
+        // takeover, which is refused by the cap, so U2 stops for a decision instead of being accepted.
         var executor = new FakeExecutor(
             FakeExecutor.Write("app.txt", "feature v2\n"),
             FakeExecutor.Write("app.txt", "nothing\n"),

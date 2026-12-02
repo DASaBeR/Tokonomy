@@ -102,7 +102,7 @@ public sealed class BenchBudgetTests : IDisposable
         // $0.30 per trial against a $0.70 total: trials 1 and 2 leave $0.10, trial 3 still starts, then nothing remains.
         var benchId = await Runner(ledger, 0.30m).RunAsync(
             taskset, config,
-            new BenchOptions { Strategies = [Strategy.CheapOnly], Repeat = 5, MaxUsd = 0.70m },
+            new BenchOptions { Arms = [BenchArm.CheapAlone], Repeat = 5, MaxUsd = 0.70m },
             Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer, default);
 
         var results = ledger.ListBenchResults(benchId);
@@ -123,7 +123,7 @@ public sealed class BenchBudgetTests : IDisposable
 
         var benchId = await Runner(ledger, 0.30m).RunAsync(
             taskset, config,
-            new BenchOptions { Strategies = [Strategy.CheapOnly], Repeat = 4 },
+            new BenchOptions { Arms = [BenchArm.CheapAlone], Repeat = 4 },
             Tokonomy.Llm.Providers.PriceTable.Empty, upstreamKey: null, observer, default);
 
         Assert.Equal(4, ledger.ListBenchResults(benchId).Count);

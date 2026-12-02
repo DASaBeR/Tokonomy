@@ -48,9 +48,9 @@ public sealed class TakeoverOrchestratorTests : IDisposable
         Rules = [new Rule("R1", "keep it small")],
     };
 
-    private async Task<RunOutcome> Run(Contract contract, Policy policy, FakeExecutor executor, Strategy strategy, IProvider? architect)
+    private async Task<RunOutcome> Run(Contract contract, Policy policy, FakeExecutor executor, IProvider? architect, bool allowEscalation = true)
     {
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = strategy.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "supervise", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, architect: architect);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -62,10 +62,9 @@ public sealed class TakeoverOrchestratorTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = new RunArtifacts(_config, "run-1"),
-            WorkerModel = strategy.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
-            UseGates = strategy.UseGates,
-            AllowEscalation = strategy.AllowEscalation,
-            MaxAttempts = strategy.MaxAttempts,
+            WorkerModel = policy.Models.Worker,
+            UseGates = true,
+            AllowEscalation = allowEscalation,
         }, null, default);
     }
 
@@ -78,7 +77,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
             FakeExecutor.Write("DOCS.md", "docs\n"));       // U2
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature fixed"));
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(["accepted", "accepted"], outcome.Units.Select(u => u.Status));
@@ -123,7 +122,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
             FakeExecutor.Write("app.txt", "feature fixed\n"));
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature fixed"));
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(2, outcome.Units[1].Attempts);
@@ -139,7 +138,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nothing\n"));
         var architect = new FakeArchitect("Sorry, I cannot fix this.");
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, architect);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Contains("takeover failed", outcome.Error, StringComparison.Ordinal);
@@ -157,7 +156,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
             FakeArchitect.Edit("app.txt", "text that is not in the file", "feature"),
             FakeArchitect.Edit("app.txt", "nothing", "feature after reask"));
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(2, architect.Requests.Count);
@@ -171,7 +170,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nothing\n"));
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "still nothing"));
 
-        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), PolicyWithGate(), executor, architect);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Contains("gate(s) still failing after the architect's edit: has-feature", outcome.Error, StringComparison.Ordinal);
@@ -192,7 +191,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
         });
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "x", "y"));
 
-        var outcome = await Run(Strategy.SingleUnit("t"), policy, executor, Strategy.Supervised, architect);
+        var outcome = await Run(Contract.SingleUnit("t"), policy, executor, architect);
 
         Assert.Equal(RunStatus.AwaitingDecision, outcome.Status);
         Assert.Contains("needs a human decision", outcome.Error, StringComparison.Ordinal);
@@ -207,7 +206,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nothing\n"));
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature"));
 
-        var outcome = await Run(TwoUnits(), policy, executor, Strategy.Supervised, architect);
+        var outcome = await Run(TwoUnits(), policy, executor, architect);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
         Assert.Contains("takeover unavailable (takeover limit reached for this unit)", outcome.Error, StringComparison.Ordinal);
@@ -221,7 +220,7 @@ public sealed class TakeoverOrchestratorTests : IDisposable
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "feature v1", "feature v2"));
         var contract = new Contract { Task = "t", Units = [new WorkUnit { Id = "U1", Title = "Edit", Spec = "edit app.txt", Files = ["app.txt"] }] };
 
-        var outcome = await Run(contract, PolicyWithGate(), executor, Strategy.Supervised, architect);
+        var outcome = await Run(contract, PolicyWithGate(), executor, architect);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var prompt = Assert.Single(architect.Requests).User;
@@ -231,15 +230,15 @@ public sealed class TakeoverOrchestratorTests : IDisposable
     }
 
     [Fact]
-    public async Task Strategies_without_escalation_never_call_the_architect()
+    public async Task Runs_without_escalation_never_call_the_architect()
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "nothing\n"));
         var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature"));
 
-        var outcome = await Run(Strategy.SingleUnit("t"), PolicyWithGate(), executor, Strategy.StrongWithGates, architect);
+        var outcome = await Run(Contract.SingleUnit("t"), PolicyWithGate(), executor, architect, allowEscalation: false);
 
         Assert.Equal(RunStatus.Fail, outcome.Status);
-        Assert.Contains("no architect escalation in this strategy", outcome.Error, StringComparison.Ordinal);
+        Assert.Contains("no architect escalation in this mode", outcome.Error, StringComparison.Ordinal);
         Assert.Empty(architect.Requests);
     }
 }

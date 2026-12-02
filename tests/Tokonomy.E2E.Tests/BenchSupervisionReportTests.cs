@@ -54,13 +54,16 @@ public class BenchSupervisionReportTests
     }
 
     [Fact]
-    public void Strategy_5_is_adaptive_and_opt_in_while_strategy_4_stays_the_default()
+    public void Bench_arms_expose_mode_and_baseline_presets_cleanly()
     {
-        var adaptive = Strategy.Parse("5");
-
-        Assert.True(adaptive.AdaptiveSupervision);
-        Assert.True(adaptive.UsesArchitectPlan && adaptive.UseGates && adaptive.AllowEscalation);
-        Assert.False(Strategy.Supervised.AdaptiveSupervision);
-        Assert.Same(Strategy.Supervised, Strategy.Default);
+        Assert.Equal(["solo", "review", "supervise", "direct", "cheap-alone"], BenchArm.All.Select(a => a.Id));
+        Assert.Equal(ExecutionMode.Solo, BenchArm.Solo.Mode);
+        Assert.Equal(ExecutionMode.Review, BenchArm.Review.Mode);
+        Assert.Equal(ExecutionMode.Supervise, BenchArm.Supervise.Mode);
+        Assert.Null(BenchArm.Direct.Mode);
+        Assert.Null(BenchArm.CheapAlone.Mode);
+        Assert.True(BenchArm.Direct.WorkerIsStrong);
+        Assert.True(BenchArm.Direct.RawPrompt);
+        Assert.False(BenchArm.CheapAlone.UseGates);
     }
 }

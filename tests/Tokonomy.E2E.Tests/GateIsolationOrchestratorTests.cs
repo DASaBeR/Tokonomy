@@ -91,7 +91,7 @@ public sealed class GateIsolationOrchestratorTests : IDisposable
 
     private async Task<RunOutcome> Run(FakeExecutor executor, Policy policy, RecordingProvider? provider)
     {
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = Strategy.StrongWithGates.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "solo", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, gateProvider: provider);
         return await orchestrator.RunAsync(new RunRequest
         {
@@ -111,7 +111,6 @@ public sealed class GateIsolationOrchestratorTests : IDisposable
             WorkerModel = "cheap",
             UseGates = true,
             AllowEscalation = true,
-            MaxAttempts = Strategy.StrongWithGates.MaxAttempts,
         }, null, default);
     }
 
@@ -254,7 +253,7 @@ public sealed class GateIsolationOrchestratorTests : IDisposable
     public async Task A_strategy_without_gates_needs_no_provider_at_all()
     {
         var executor = new FakeExecutor(FakeExecutor.Write("app.txt", "feature v2\n"));
-        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = Strategy.StrongWithGates.Id, TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
+        _ledger.StartRun(new RunRecord { Id = "run-1", Strategy = "3", TaskId = "t", Repo = _repo.Path, Status = RunStatus.Planned, Started = DateTimeOffset.UtcNow });
         var orchestrator = new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor);
 
         var outcome = await orchestrator.RunAsync(new RunRequest

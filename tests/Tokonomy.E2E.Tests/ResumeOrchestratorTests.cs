@@ -81,7 +81,13 @@ public sealed class ResumeOrchestratorTests : IDisposable
         return new ResumeRequest { PlanState = a.LoadPlanState(), RunState = a.LoadRunState() };
     }
 
-    private async Task<RunOutcome> Run(Policy policy, FakeExecutor executor, IProvider? architect, Strategy strategy, bool resume = false, Contract? plan = null) =>
+    private async Task<RunOutcome> Run(
+        Policy policy,
+        FakeExecutor executor,
+        IProvider? architect,
+        ExecutionMode? mode = null,
+        bool resume = false,
+        Contract? plan = null) =>
         await new RunOrchestrator(new ProcessRunner(), _ledger, new Supervisor(), _ => executor, architect: architect).RunAsync(new RunRequest
         {
             RunId = "run-1",
@@ -92,11 +98,11 @@ public sealed class ResumeOrchestratorTests : IDisposable
             ExecutorName = "fake",
             Executor = new ExecutorDefinition { Cmd = ["fake"], Capabilities = { Headless = true, ReportsTokens = true } },
             Artifacts = Artifacts,
+            Mode = mode,
             WorkerModel = "cheap",
-            UseGates = strategy.UseGates,
-            AllowEscalation = strategy.AllowEscalation,
-            AdaptiveSupervision = strategy.AdaptiveSupervision,
-            MaxAttempts = strategy.MaxAttempts,
+            UseGates = true,
+            AllowEscalation = true,
+            MaxAttempts = 2,
             AlreadySpentUsd = _ledger.GetRun("run-1")!.TotalUsd,
             Resume = resume ? LoadResume() : null,
         }, null, default);
@@ -115,14 +121,14 @@ public sealed class ResumeOrchestratorTests : IDisposable
     private static string Decide(object decision, string edits = "") => "```json\n" + JsonSerializer.Serialize(decision) + "\n```\n" + edits;
 
     [Fact]
-    public async Task Strategy_4_resumes_after_a_completed_unit_without_running_it_again()
+    public async Task Resumes_after_a_completed_unit_without_running_it_again()
     {
         var first = new FakeExecutor(Do(("app.txt", "feature v2\n")), CrashNow());
-        var crashed = await Run(PolicyWithGate(), first, null, Strategy.Supervised);
+        var crashed = await Run(PolicyWithGate(), first, null);
         Assert.Equal(RunStatus.Error, crashed.Status);
 
         var second = new FakeExecutor(Do(("DOCS.md", "docs\n")));
-        var outcome = await Run(PolicyWithGate(), second, null, Strategy.Supervised, resume: true);
+        var outcome = await Run(PolicyWithGate(), second, null, resume: true);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Equal(["U2"], outcome.Units.Select(u => u.UnitId));               // U1 is not executed again
@@ -138,7 +144,7 @@ public sealed class ResumeOrchestratorTests : IDisposable
     public async Task An_interrupted_unit_restarts_from_its_last_commit_and_its_unverified_work_is_saved_not_reused()
     {
         var first = new FakeExecutor(CrashNow(("app.txt", "half-done work\n")));
-        await Run(PolicyWithGate(), first, null, Strategy.Supervised); // the run branch stays in-place, like after a hard kill
+        await Run(PolicyWithGate(), first, null); // the run branch stays in-place, like after a hard kill
 
         var second = new FakeExecutor(
             (_, dir) =>
@@ -147,67 +153,11 @@ public sealed class ResumeOrchestratorTests : IDisposable
                 File.WriteAllText(Path.Combine(dir, "app.txt"), "feature v2\n");
             },
             Do(("DOCS.md", "docs\n")));
-        var outcome = await Run(PolicyWithGate(), second, null, Strategy.Supervised, resume: true);
+        var outcome = await Run(PolicyWithGate(), second, null, resume: true);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         var patch = Assert.Single(Directory.GetFiles(Path.Combine(Artifacts.Directory, "recovery"), "*.patch"));
         Assert.Contains("half-done work", File.ReadAllText(patch), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task After_an_instruction_correction_the_resumed_worker_gets_the_latest_revision_and_nothing_is_duplicated()
-    {
-        var first = new FakeExecutor(
-            Do((Tokonomy.Core.Supervision.WorkerReports.FileName, """{"status":"blocked","reason":"missing_interface","description":"no FeatureService"}""")),
-            CrashNow());
-        var architect = new FakeArchitect(Decide(new
-        {
-            level = 1,
-            root_cause = "plan_error",
-            diagnosis = "There is no FeatureService.",
-            instructions = "Edit app.txt directly.",
-            plan_updates = new object[] { new { op = "update_unit", unit = "U2", constraints = new[] { "mention app.txt" } } },
-            lessons = new object[] { new { text = "No FeatureService exists.", scope = "global" } },
-        }));
-        Assert.Equal(RunStatus.Error, (await Run(PolicyWithGate(), first, architect, Strategy.Adaptive)).Status);
-        var callsBefore = CountRows("SELECT COUNT(*) FROM llm_calls");
-        var revisionsBefore = CountRows("SELECT COUNT(*) FROM plan_revisions");
-
-        var second = new FakeExecutor(Do(("app.txt", "feature v2\n")), Do(("DOCS.md", "about app.txt\n")));
-        var outcome = await Run(PolicyWithGate(), second, architect, Strategy.Adaptive, resume: true);
-
-        Assert.Equal(RunStatus.Pass, outcome.Status);
-        Assert.Single(architect.Requests);                                         // the intervention is not repeated
-        var brief = second.Calls[0].Brief.Body;
-        Assert.Equal("U1-a2", second.Calls[0].Brief.Label);                       // numbering continues after the recorded attempt
-        Assert.Contains("Plan revision 3", brief, StringComparison.Ordinal);
-        Assert.Contains("Edit app.txt directly.", brief, StringComparison.Ordinal);
-        Assert.Contains("No FeatureService exists.", brief, StringComparison.Ordinal);
-        Assert.Contains("mention app.txt", second.Calls[1].Brief.Body, StringComparison.Ordinal);
-        Assert.Equal(1, CountRows("SELECT COUNT(*) FROM interventions"));
-        Assert.Equal(revisionsBefore, CountRows("SELECT COUNT(*) FROM plan_revisions"));
-        Assert.Equal(callsBefore, CountRows("SELECT COUNT(*) FROM llm_calls"));   // nothing billed twice
-    }
-
-    [Fact]
-    public async Task An_intervention_interrupted_mid_call_is_asked_again_once_and_recorded_once()
-    {
-        var first = new FakeExecutor(Do((Tokonomy.Core.Supervision.WorkerReports.FileName, """{"status":"blocked","reason":"x","description":"stuck"}""")));
-        var crashing = new CrashingArchitect();
-        Assert.Equal(RunStatus.Error, (await Run(PolicyWithGate(), first, crashing, Strategy.Adaptive)).Status);
-        Assert.Equal(RunPhases.Supervision, Artifacts.LoadRunState()!.Phase);
-        Assert.Equal(0, CountRows("SELECT COUNT(*) FROM interventions"));
-
-        var architect = new FakeArchitect(Decide(new { level = 1, diagnosis = "Just edit app.txt.", instructions = "Write feature v2 into app.txt." }));
-        var second = new FakeExecutor(
-            Do((Tokonomy.Core.Supervision.WorkerReports.FileName, """{"status":"blocked","reason":"x","description":"stuck"}""")),
-            Do(("app.txt", "feature v2\n")),
-            Do(("DOCS.md", "d\n")));
-        var outcome = await Run(PolicyWithGate(), second, architect, Strategy.Adaptive, resume: true);
-
-        Assert.Equal(RunStatus.Pass, outcome.Status);
-        Assert.Single(architect.Requests);
-        Assert.Equal(1, CountRows("SELECT COUNT(*) FROM interventions"));
     }
 
     [Fact]
@@ -216,14 +166,13 @@ public sealed class ResumeOrchestratorTests : IDisposable
         var policy = PolicyWithGate();
         policy.Escalation.MaxRetriesPerUnit = 1;
         var first = new FakeExecutor(Do(("app.txt", "nothing\n")), CrashNow());
-        var architect = new FakeArchitect(Decide(new { level = 3, diagnosis = "rewrite", summary = "fixed", why = "deleted" },
-            FakeArchitect.Edit("app.txt", "nothing", "feature by architect")));
-        Assert.Equal(RunStatus.Error, (await Run(policy, first, architect, Strategy.Adaptive)).Status);
+        var architect = new FakeArchitect(FakeArchitect.Edit("app.txt", "nothing", "feature by architect"));
+        Assert.Equal(RunStatus.Error, (await Run(policy, first, architect)).Status);
 
         var second = new FakeExecutor(
             Do(("app.txt", "feature changed\n"), ("DOCS.md", "d\n")),   // breaks the architect's locked line
             Do(("app.txt", "feature by architect\n")));
-        var outcome = await Run(PolicyWithGate(), second, architect, Strategy.Adaptive, resume: true);
+        var outcome = await Run(PolicyWithGate(), second, architect, resume: true);
 
         Assert.Equal(RunStatus.Pass, outcome.Status);
         Assert.Single(architect.Requests);                                         // the takeover is not applied again
@@ -232,66 +181,16 @@ public sealed class ResumeOrchestratorTests : IDisposable
     }
 
     [Fact]
-    public async Task A_guided_correction_before_the_crash_is_not_repeated_and_the_unfinished_unit_is_reviewed_again()
-    {
-        var policy = PolicyWithGate();
-        policy.Escalation.MaxRetriesPerUnit = 1;
-        policy.Review.Mode = ReviewConfig.Always;
-        policy.Review.ArchitectChanges = ReviewConfig.Off;
-        var first = new FakeExecutor(Do(("app.txt", "nothing\n")), Do(("DOCS.md", "d\n")), CrashNow());
-        var architect = new FakeArchitect(
-            Decide(new { level = 2, diagnosis = "deleted the word", summary = "restored it" }, FakeArchitect.Edit("app.txt", "nothing", "feature v2")),
-            JsonSerializer.Serialize(new { verdict = "request_changes", summary = "explain more", findings = new[] { new { severity = "medium", description = "too short" } } }));
-        Assert.Equal(RunStatus.Error, (await Run(policy, first, architect, Strategy.Adaptive)).Status);
-        Assert.Equal(2, architect.Requests.Count);
-
-        var resumedArchitect = new FakeArchitect(JsonSerializer.Serialize(new { verdict = "approve", summary = "ok", findings = Array.Empty<object>() }));
-        var second = new FakeExecutor(Do(("DOCS.md", "docs explaining the feature\n")));
-        var outcome = await Run(policy, second, resumedArchitect, Strategy.Adaptive, resume: true);
-
-        Assert.Equal(RunStatus.Pass, outcome.Status);
-        Assert.Equal(["U2"], outcome.Units.Select(u => u.UnitId));
-        Assert.Single(resumedArchitect.Requests);                                 // only U2's review; U1's correction stands
-        Assert.Equal(1, CountRows("SELECT COUNT(*) FROM interventions WHERE level = 2"));
-        Assert.Equal(0, CountRows("SELECT COUNT(*) FROM unit_reviews WHERE unit_id = 'U1'"));
-        Assert.Equal(2, CountRows("SELECT COUNT(*) FROM unit_reviews WHERE unit_id = 'U2'")); // the pre-crash review is kept, U2 is reviewed again
-    }
-
-    [Fact]
-    public async Task A_plan_revision_that_reached_the_state_but_not_the_ledger_is_recorded_on_resume()
-    {
-        var first = new FakeExecutor(
-            Do((Tokonomy.Core.Supervision.WorkerReports.FileName, """{"status":"blocked","reason":"x","description":"y"}""")),
-            CrashNow());
-        var architect = new FakeArchitect(Decide(new { level = 1, diagnosis = "d", instructions = "Edit app.txt.", lessons = new object[] { new { text = "L", scope = "global" } } }));
-        await Run(PolicyWithGate(), first, architect, Strategy.Adaptive);
-        var saved = Artifacts.LoadPlanState()!.Revisions.Count;
-        using (var c = new SqliteConnection($"Data Source={Path.Combine(_config, "ledger.db")};Pooling=False"))
-        {
-            c.Open();
-            using var cmd = c.CreateCommand();
-            cmd.CommandText = "DELETE FROM plan_revisions WHERE revision = (SELECT MAX(revision) FROM plan_revisions)"; // the crash window
-            cmd.ExecuteNonQuery();
-        }
-
-        var outcome = await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n")), Do(("DOCS.md", "d\n"))), architect, Strategy.Adaptive, resume: true);
-
-        Assert.Equal(RunStatus.Pass, outcome.Status);
-        Assert.Equal(saved, CountRows("SELECT COUNT(DISTINCT revision) FROM plan_revisions"));
-        Assert.Equal(saved, CountRows("SELECT COUNT(*) FROM plan_revisions"));
-    }
-
-    [Fact]
     public async Task A_branch_changed_by_hand_is_refused()
     {
         var first = new FakeExecutor(Do(("app.txt", "feature v2\n")), CrashNow());
-        var crashed = await Run(PolicyWithGate(), first, null, Strategy.Supervised);
+        var crashed = await Run(PolicyWithGate(), first, null);
         _repo.Git("checkout", "-q", crashed.Branch);
         _repo.Write("README.md", "# edited by hand\n");
         _repo.Git("-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qam", "manual edit");
         _repo.Git("checkout", "-q", "main");
 
-        var outcome = await Run(PolicyWithGate(), new FakeExecutor(Do(("DOCS.md", "d\n"))), null, Strategy.Supervised, resume: true);
+        var outcome = await Run(PolicyWithGate(), new FakeExecutor(Do(("DOCS.md", "d\n"))), null, resume: true);
 
         Assert.Equal(RunStatus.Error, outcome.Status);
         Assert.Contains("was not made by Tokonomy", outcome.Error, StringComparison.Ordinal);
@@ -300,7 +199,7 @@ public sealed class ResumeOrchestratorTests : IDisposable
     [Fact]
     public async Task A_corrupt_plan_state_is_refused()
     {
-        await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n")), CrashNow()), null, Strategy.Supervised);
+        await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n")), CrashNow()), null);
         File.WriteAllText(Artifacts.PlanStatePath, "{ \"original\": ");
 
         var request = LoadResumeTolerant();
@@ -317,11 +216,11 @@ public sealed class ResumeOrchestratorTests : IDisposable
     [Fact]
     public async Task Accepted_units_that_no_longer_pass_their_gates_stop_the_resume()
     {
-        await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n")), CrashNow()), null, Strategy.Supervised);
+        await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n")), CrashNow()), null);
         var stricter = PolicyWithGate();
         stricter.Gates = [new GateConfig { Name = "needs-v3", Cmd = Shell.WhenChanged("grep -q v3 app.txt || exit 1", "if ((Get-Content -Raw app.txt) -notmatch 'v3') { exit 1 }") }];
 
-        var outcome = await Run(stricter, new FakeExecutor(Do(("DOCS.md", "d\n"))), null, Strategy.Supervised, resume: true);
+        var outcome = await Run(stricter, new FakeExecutor(Do(("DOCS.md", "d\n"))), null, resume: true);
 
         Assert.Equal(RunStatus.Error, outcome.Status);
         Assert.Contains("no longer pass their gates", outcome.Error, StringComparison.Ordinal);
@@ -332,7 +231,7 @@ public sealed class ResumeOrchestratorTests : IDisposable
     {
         using var held = Artifacts.AcquireLock();
 
-        var outcome = await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n"))), null, Strategy.Supervised);
+        var outcome = await Run(PolicyWithGate(), new FakeExecutor(Do(("app.txt", "feature v2\n"))), null);
 
         Assert.Equal(RunStatus.Error, outcome.Status);
         Assert.Contains("in use by another Tokonomy process", outcome.Error, StringComparison.Ordinal);
@@ -347,13 +246,13 @@ public sealed class ResumeOrchestratorTests : IDisposable
         var first = new FakeExecutor(
             Do(("app.txt", "feature v2\n")),
             Do(("DOCS.md", "docs\n"), ("secrets.txt", "x\n")));
-        var paused = await Run(policy, first, null, Strategy.Supervised);
+        var paused = await Run(policy, first, null);
 
         Assert.Equal(RunStatus.AwaitingDecision, paused.Status);
         Assert.Equal(2, first.Calls.Count);
 
         // Simulate a process restart before the user runs `tokonomy decide`.
-        var refused = await Run(policy, new FakeExecutor(Do(("app.txt", "nope\n"))), null, Strategy.Supervised, resume: true);
+        var refused = await Run(policy, new FakeExecutor(Do(("app.txt", "nope\n"))), null, resume: true);
         Assert.Equal(RunStatus.Error, refused.Status);
         Assert.Contains("waiting for decision", refused.Error, StringComparison.Ordinal);
 
@@ -364,7 +263,7 @@ public sealed class ResumeOrchestratorTests : IDisposable
             null, DateTimeOffset.UtcNow));
 
         var second = new FakeExecutor(Do(("unused.txt", "x")));
-        var completed = await Run(policy, second, null, Strategy.Supervised, resume: true);
+        var completed = await Run(policy, second, null, resume: true);
 
         Assert.Equal(RunStatus.Pass, completed.Status);
         Assert.Empty(second.Calls); // U1 stayed committed; U2 patch replayed cleanly

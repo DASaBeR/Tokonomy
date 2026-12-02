@@ -87,10 +87,10 @@ public static class BenchReport
         var sb = new StringBuilder();
         sb.AppendLine($"# Benchmark {benchId}");
         sb.AppendLine();
-        sb.AppendLine($"{tasks.Count} task(s) × {stats.Count} strateg{(stats.Count == 1 ? "y" : "ies")} × up to {repeats} repeat(s). " +
+        sb.AppendLine($"{tasks.Count} task(s) × {stats.Count} arm(s) × up to {repeats} repeat(s). " +
                       "Success = hidden acceptance check passed. Claims apply only to these tasks.");
         sb.AppendLine();
-        sb.AppendLine("| Strategy | Trials | Passed | Pass rate | Total cost | Cost per success | Cost per trial (min–max) | Tokens (fresh in + out) | Tokens per success | Cache reads | Avg time per trial |");
+        sb.AppendLine("| Arm | Trials | Passed | Pass rate | Total cost | Cost per success | Cost per trial (min–max) | Tokens (fresh in + out) | Tokens per success | Cache reads | Avg time per trial |");
         sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var s in stats)
         {
@@ -104,10 +104,10 @@ public static class BenchReport
         sb.AppendLine();
         sb.AppendLine("## Supervision");
         sb.AppendLine();
-        sb.AppendLine("Totals over all trials of a strategy. Interventions are architect supervision calls (strategy 5); takeovers are architect-written units; " +
-                      "repeated mistakes are failures of the lessons check (a corrected mistake made again); violations are high-severity review findings.");
+        sb.AppendLine("Totals over all trials of an arm. Interventions are architect supervision/split calls; takeovers are architect-written units; " +
+                      "repeated mistakes are failures of the lessons check; violations are high-severity review findings.");
         sb.AppendLine();
-        sb.AppendLine("| Strategy | Units accepted | Without takeover | Worker retries | Takeovers | Interventions (L1 / L2) | Plan revisions | Review change requests | Violations | Repeated mistakes | Human decisions |");
+        sb.AppendLine("| Arm | Units accepted | Without takeover | Worker retries | Takeovers | Interventions (L1 / L2) | Plan revisions | Review change requests | Violations | Repeated mistakes | Human decisions |");
         sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var s in stats)
         {
@@ -120,10 +120,10 @@ public static class BenchReport
         sb.AppendLine();
         sb.AppendLine("## Quality and behaviour");
         sb.AppendLine();
-        sb.AppendLine("Judge = an independent architect review of each trial's final diff against the task alone (same prompt for every strategy; " +
+        sb.AppendLine("Judge = an independent architect review of each trial's final diff against the task alone (same prompt for every arm; " +
                       "not charged to trials). Unplanned = files changed that no unit of the final plan named (tests excluded).");
         sb.AppendLine();
-        sb.AppendLine("| Strategy | Judge approved | Unplanned changes | Blocker reports | L3 takeovers | Failed takeovers | Splits | Lessons | Infra failures |");
+        sb.AppendLine("| Arm | Judge approved | Unplanned changes | Blocker reports | L3 takeovers | Failed takeovers | Splits | Lessons | Infra failures |");
         sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var s in stats)
         {
@@ -145,7 +145,7 @@ public static class BenchReport
             sb.AppendLine("Approved / judged per judge; \"Unavailable\" verdicts are not counted as judged. Unanimous = every available judge approved. " +
                           "Judges that share a model family with the architect or the worker can favour its output; read the judges that do not.");
             sb.AppendLine();
-            sb.AppendLine("| Strategy | " + string.Join(" | ", judgeNames) + " | Unanimous approve |");
+            sb.AppendLine("| Arm | " + string.Join(" | ", judgeNames) + " | Unanimous approve |");
             sb.AppendLine("|---|" + string.Concat(judgeNames.Select(_ => "---:|")) + "---:|");
             foreach (var s in stats)
             {
@@ -165,9 +165,9 @@ public static class BenchReport
         sb.AppendLine("## Uncertainty (directional only)");
         sb.AppendLine();
         sb.AppendLine("95% percentile bootstrap intervals (2000 resamples, fixed seed) over trials, treating trials as independent; this ignores that trials of one task are " +
-                      "correlated, so the real uncertainty is wider. With this few trials per strategy, read differences as hints, not results.");
+                      "correlated, so the real uncertainty is wider. With this few trials per arm, read differences as hints, not results.");
         sb.AppendLine();
-        sb.AppendLine("| Strategy | Trials | Pass rate (95% CI) | Cost per success (95% CI) |");
+        sb.AppendLine("| Arm | Trials | Pass rate (95% CI) | Cost per success (95% CI) |");
         sb.AppendLine("|---|---:|---:|---:|");
         foreach (var s in stats)
         {
@@ -187,7 +187,7 @@ public static class BenchReport
             sb.AppendLine();
             sb.AppendLine("Shared plans are recorded once, in the trial that made them; the per-trial cost above charges them to every trial that used them.");
             sb.AppendLine();
-            sb.AppendLine("| Strategy | " + string.Join(" | ", purposes) + " |");
+            sb.AppendLine("| Arm | " + string.Join(" | ", purposes) + " |");
             sb.AppendLine("|---|" + string.Concat(purposes.Select(_ => "---:|")));
             foreach (var s in stats)
             {
@@ -199,7 +199,7 @@ public static class BenchReport
         sb.AppendLine();
         sb.AppendLine("## Trials");
         sb.AppendLine();
-        sb.AppendLine("| Task | Strategy | # | Accepted | Run | Cost | Time | Attempts | Retries | Interventions | Revisions | Judge | Unplanned | Note |");
+        sb.AppendLine("| Task | Arm | # | Accepted | Run | Cost | Time | Attempts | Retries | Interventions | Revisions | Judge | Unplanned | Note |");
         sb.AppendLine("|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|");
         foreach (var r in results)
         {
@@ -215,7 +215,7 @@ public static class BenchReport
         sb.AppendLine();
         sb.AppendLine("Input is fresh (uncached) prompt tokens; cache reads are listed separately and billed at a lower rate. Antigravity counts its thinking tokens in the output.");
         sb.AppendLine();
-        sb.AppendLine("| Strategy | Model | Calls | Input (fresh) | Cache reads | Output | Cost |");
+        sb.AppendLine("| Arm | Model | Calls | Input (fresh) | Cache reads | Output | Cost |");
         sb.AppendLine("|---|---|---:|---:|---:|---:|---:|");
         foreach (var s in stats)
         {

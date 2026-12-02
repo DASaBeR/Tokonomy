@@ -174,7 +174,7 @@ public sealed partial class RunOrchestrator
         return new ShellApprovalStep(false, false, null, ShellGrant.Of(approved));
     }
 
-    private async Task<DecisionResumeStep?> TryResumeAnsweredHumanDecisionAsync(
+    private static async Task<DecisionResumeStep?> TryResumeAnsweredHumanDecisionAsync(
         RunContext ctx, WorkUnit unit, UnitState state, UnitTrack track, string unitStart,
         HashSet<string> approvedProtectedPaths, CancellationToken ct)
     {
@@ -228,28 +228,11 @@ public sealed partial class RunOrchestrator
             return new DecisionResumeStep(Failed: false, Accepted: false, Note: "approved", Feedback: answer.Detail, AllowDeps: allowDeps);
         }
 
-        var (gateResults, _) = await RunGatesAsync(ctx.Request, $"{unit.Id}-dec", ctx.Workspace.Path, diff, ctx.Gates, ctx.Baseline, ctx.Locks, ct,
-            ctx.Adaptive ? ctx.Plan.LessonsFor(unit.Id) : []);
+        var (gateResults, _) = await RunGatesAsync(ctx.Request, $"{unit.Id}-dec", ctx.Workspace.Path, diff, ctx.Gates, ctx.Baseline, ctx.Locks, ct);
         if (gateResults.Any(g => g.Blocking))
         {
             return new DecisionResumeStep(Failed: false, Accepted: false, Note: "approved but gates failed",
                 Feedback: BriefWriter.Feedback("Approved human decision, but checks failed", gateResults), AllowDeps: allowDeps);
-        }
-
-        if (ctx.Adaptive && architect is not null && pending.Decision.Type != DecisionType.HumanReview)
-        {
-            var deviation = PlanDeviation.Detect(unit, diff.ChangedPaths, ctx.AcceptanceDir);
-            var verdict = await ReviewAsync(ctx, unit, state, track, null, diff, gateResults, deviation, unitStart, ct);
-            if (verdict.Kind == StepKind.Resume)
-            {
-                return new DecisionResumeStep(Failed: false, Accepted: false, Note: "approved; review asked changes", Feedback: verdict.Feedback, AllowDeps: allowDeps);
-            }
-
-            if (verdict.Kind is StepKind.Failed or StepKind.Human or StepKind.Replaced)
-            {
-                await ctx.Workspace.ResetAsync(unitStart, CancellationToken.None, ctx.Watch.KnownLinks);
-                return new DecisionResumeStep(Failed: true, Accepted: false, Note: verdict.Note, Feedback: null, AllowDeps: allowDeps);
-            }
         }
 
         await ctx.Workspace.CommitAsync($"tokonomy({unit.Id}): {unit.Title}", ct);

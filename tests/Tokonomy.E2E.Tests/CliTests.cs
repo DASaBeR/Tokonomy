@@ -277,4 +277,117 @@ public sealed class CliTests : IDisposable
             Assert.DoesNotContain(Environment.UserName, payload, StringComparison.Ordinal);
         }
     }
+
+    [Theory]
+    [InlineData("plan", "--strategy", "5", "Add feature")]
+    [InlineData("run", "--strategy", "4")]
+    [InlineData("build", "--strategy", "5", "Add feature")]
+    public async Task Legacy_strategy_flag_is_rejected_with_pointer_to_mode(params string[] args)
+    {
+        var (exit, output) = await Run(args);
+
+        Assert.Equal(2, exit);
+        Assert.Contains("--strategy has been removed", output, StringComparison.Ordinal);
+        Assert.Contains("--mode", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Bench_legacy_strategies_flag_is_rejected_with_pointer_to_arms()
+    {
+        var (exit, output) = await Run("bench", "tasks.yaml", "--strategies", "4,5");
+
+        Assert.Equal(2, exit);
+        Assert.Contains("--strategies has been removed", output, StringComparison.Ordinal);
+        Assert.Contains("--arms", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("plan")]
+    [InlineData("run")]
+    [InlineData("build")]
+    [InlineData("bench")]
+    public async Task Help_does_not_advertise_legacy_strategy_flags(string command)
+    {
+        var (exit, output) = await Run(command, "--help");
+
+        Assert.Equal(0, exit);
+        Assert.DoesNotContain("--strategy", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("--strategies", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Report_reads_pre_mode_v4_ledger_and_legacy_summary_artifacts_without_old_engine()
+    {
+        await Run("init", "--strong", "claude", "--cheap", "antigravity", "--path", _repo);
+        var dbPath = Path.Combine(ConfigDir, "ledger.db");
+        if (File.Exists(dbPath))
+        {
+            File.Delete(dbPath);
+        }
+
+        // Seed a v4 (pre-P3) SQLite ledger with legacy numeric strategy IDs 4 and 5.
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath};Pooling=False"))
+        {
+            conn.Open();
+            using var setup = conn.CreateCommand();
+            setup.CommandText = """
+                CREATE TABLE runs(id TEXT PRIMARY KEY, strategy TEXT NOT NULL, task_id TEXT NOT NULL, repo TEXT NOT NULL, base_sha TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, started TEXT NOT NULL, ended TEXT, cost_source TEXT NOT NULL DEFAULT 'Metered');
+                CREATE TABLE units(id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, takeovers INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id, id));
+                CREATE TABLE attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT NOT NULL, n INTEGER NOT NULL, executor TEXT NOT NULL, model TEXT, exit_code INTEGER, duration_ms INTEGER, diff_lines INTEGER, decision TEXT, reason TEXT);
+                CREATE TABLE gate_results(id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id INTEGER NOT NULL REFERENCES attempts(id), gate TEXT NOT NULL, status TEXT NOT NULL, baseline_passed INTEGER, new_failures_json TEXT NOT NULL DEFAULT '[]', output_path TEXT, duration_ms INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE llm_calls(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT, role TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, usd_micros INTEGER NOT NULL, source TEXT NOT NULL, purpose TEXT);
+                CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), ts TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+                CREATE TABLE bench_results(id INTEGER PRIMARY KEY AUTOINCREMENT, bench_id TEXT NOT NULL, task_id TEXT NOT NULL, strategy TEXT NOT NULL, repeat INTEGER NOT NULL, run_id TEXT NOT NULL, run_status TEXT NOT NULL, accepted INTEGER NOT NULL, usd_micros INTEGER NOT NULL, cost_source TEXT NOT NULL, duration_ms INTEGER NOT NULL, note TEXT);
+                CREATE TABLE plan_revisions(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), revision INTEGER NOT NULL, ts TEXT NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, trigger TEXT, changes_json TEXT NOT NULL, requires_approval INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE interventions(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT NOT NULL, ts TEXT NOT NULL, trigger TEXT NOT NULL, level INTEGER NOT NULL, root_cause TEXT, diagnosis TEXT, action TEXT, outcome TEXT NOT NULL, plan_revision INTEGER, evidence_json TEXT NOT NULL DEFAULT '[]', usd_micros INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE unit_reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id), unit_id TEXT NOT NULL, ts TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT, why TEXT, findings_json TEXT NOT NULL DEFAULT '[]');
+                PRAGMA user_version = 4;
+                INSERT INTO runs(id, strategy, task_id, repo, base_sha, status, started, ended, cost_source)
+                VALUES
+                  ('legacy-s4', '4', 'demo-task', $repo, 'abc1234', 'Pass', '2026-10-01T10:00:00Z', '2026-10-01T10:05:00Z', 'Metered'),
+                  ('legacy-s5', '5', 'demo-task', $repo, 'def5678', 'Fail', '2026-10-02T10:00:00Z', '2026-10-02T10:06:00Z', 'Estimated');
+                INSERT INTO units(id, run_id, name, status, attempts, takeovers)
+                VALUES
+                  ('U1', 'legacy-s4', 'Legacy feature', 'accepted', 1, 0),
+                  ('U1', 'legacy-s5', 'Legacy adaptive', 'failed', 2, 1);
+                """;
+            setup.Parameters.AddWithValue("$repo", _repo);
+            setup.ExecuteNonQuery();
+        }
+
+        // Legacy plan.json (has strategy "4" and no "mode" field) + legacy run-summary.json should remain readable.
+        var runDir = Path.Combine(ConfigDir, "runs", "legacy-s4");
+        Directory.CreateDirectory(runDir);
+        await File.WriteAllTextAsync(Path.Combine(runDir, "plan.json"), """
+            {
+              "run_id": "legacy-s4",
+              "task": "demo-task",
+              "strategy": "4",
+              "base_sha": "abc1234",
+              "created": "2026-10-01T10:00:00+00:00",
+              "contract": { "task": "demo-task", "units": [{ "id": "U1", "title": "Legacy feature", "spec": "x" }] }
+            }
+            """);
+
+        var (listExit, listOut) = await Run("report", "--config", ConfigDir);
+        Assert.Equal(0, listExit);
+        Assert.Contains("legacy strategy 4", listOut, StringComparison.Ordinal);
+        Assert.Contains("legacy strategy 5", listOut, StringComparison.Ordinal);
+
+        var (detailExit, detailOut) = await Run("report", "legacy-s4", "--config", ConfigDir);
+        Assert.Equal(0, detailExit);
+        Assert.Contains("legacy strategy 4", detailOut, StringComparison.Ordinal);
+
+        // Old bench summary JSON also deserializes cleanly.
+        var oldBenchSummary = """
+            {
+              "bench": "b-old",
+              "strategies": ["4", "5"],
+              "arms": [{ "strategy": "4", "trials": 3, "accepted": 3, "accept_rate": 1.0, "median_usd": 0.1, "total_usd": 0.3 }]
+            }
+            """;
+        using var benchDoc = JsonDocument.Parse(oldBenchSummary);
+        Assert.Equal("4", benchDoc.RootElement.GetProperty("strategies")[0].GetString());
+    }
 }
