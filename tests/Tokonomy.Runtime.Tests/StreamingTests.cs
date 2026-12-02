@@ -175,6 +175,60 @@ public class CliProviderStreamingTests
         Assert.Equal(2, agy.Specs.Count);
         Assert.Equal(2, codex.Specs.Count);
     }
+
+    private static ProcessOutcome AgySuccess(string model) => ScriptedRunner.Done(
+        "{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"model\":\"" + model + "\",\"cwd\":\"X\",\"tools\":[\"read_file\"],\"permission_mode\":\"request-review\"}}\n" +
+        "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"duration_seconds\":1.0,\"num_turns\":1,\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":15}}}\n");
+
+    [Theory]
+    [InlineData("gemini-4-hydrogen-medium", "medium", "gemini-4-hydrogen-medium")]
+    [InlineData("gemini-4-hydrogen-medium", null, "gemini-4-hydrogen-medium")]
+    [InlineData("gemini-4-hydrogen", "medium", "gemini-4-hydrogen-medium")]
+    public async Task Agy_cli_resolves_model_and_never_passes_effort_flag(string requestedModel, string? effort, string expectedModel)
+    {
+        var runner = new ScriptedRunner(([], AgySuccess(expectedModel)));
+        var scratchRoot = Path.Combine(Path.GetTempPath(), "tk-agy-effort-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var provider = new AgyCliProvider(runner, command: Environment.ProcessPath!, scratchRoot: scratchRoot);
+            var response = await provider.CompleteAsync(new ProviderRequest(requestedModel, "s", "u", Effort: effort), default);
+
+            Assert.Equal("ok", response.Text);
+            Assert.Equal(expectedModel, response.Model);
+            var args = Assert.Single(runner.Specs).Args.ToList();
+            var modelIdx = args.IndexOf("--model");
+            Assert.True(modelIdx >= 0);
+            Assert.Equal(expectedModel, args[modelIdx + 1]);
+            Assert.DoesNotContain("--effort", args);
+        }
+        finally
+        {
+            try { Directory.Delete(scratchRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData("gemini-4-hydrogen-medium", "high", "conflicting with effort 'high'")]
+    [InlineData("gemini-4-hydrogen", "max", "does not support thinking effort 'max'")]
+    [InlineData("gemini-4-hydrogen-medium", "max", "does not support thinking effort 'max'")]
+    public async Task Agy_cli_rejects_conflicting_suffix_and_max_effort(string requestedModel, string effort, string expectedError)
+    {
+        var runner = new ScriptedRunner(([], AgySuccess(requestedModel)));
+        var scratchRoot = Path.Combine(Path.GetTempPath(), "tk-agy-effort-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var provider = new AgyCliProvider(runner, command: Environment.ProcessPath!, scratchRoot: scratchRoot);
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                provider.CompleteAsync(new ProviderRequest(requestedModel, "s", "u", Effort: effort), default));
+
+            Assert.Contains(expectedError, ex.Message, StringComparison.Ordinal);
+            Assert.Empty(runner.Specs);
+        }
+        finally
+        {
+            try { Directory.Delete(scratchRoot, recursive: true); } catch { }
+        }
+    }
 }
 
 public class ApiProviderStreamingTests
@@ -298,6 +352,25 @@ public class ApiProviderStreamingTests
             Provider(handler, idle: TimeSpan.FromMilliseconds(300)).CompleteAsync(new ProviderRequest("m", "s", "u"), default));
 
         Assert.Contains("stopped sending data", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Sends_reasoning_effort_when_configured_and_omits_when_unset()
+    {
+        var upstream = new FakeUpstream((_, _) => FakeUpstream.Sse(Chunk("ok") + Chunk("", Usage) + "data: [DONE]\n\n"));
+        var provider = Provider(upstream);
+
+        await provider.CompleteAsync(new ProviderRequest("m", "s", "u"), default);
+        await provider.CompleteAsync(new ProviderRequest("m", "s", "u", Effort: "low"), default);
+        await provider.CompleteAsync(new ProviderRequest("m", "s", "u", Effort: "medium"), default);
+        await provider.CompleteAsync(new ProviderRequest("m", "s", "u", Effort: "high"), default);
+        await provider.CompleteAsync(new ProviderRequest("m", "s", "u", Effort: "xhigh"), default);
+
+        Assert.DoesNotContain("reasoning_effort", upstream.Requests[0].Body, StringComparison.Ordinal);
+        Assert.Contains("\"reasoning_effort\":\"low\"", upstream.Requests[1].Body, StringComparison.Ordinal);
+        Assert.Contains("\"reasoning_effort\":\"medium\"", upstream.Requests[2].Body, StringComparison.Ordinal);
+        Assert.Contains("\"reasoning_effort\":\"high\"", upstream.Requests[3].Body, StringComparison.Ordinal);
+        Assert.Contains("\"reasoning_effort\":\"xhigh\"", upstream.Requests[4].Body, StringComparison.Ordinal);
     }
 
     [Fact]

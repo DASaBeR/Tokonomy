@@ -40,6 +40,8 @@ public static class RunEstimator
         }
 
         var (recommended, reason) = Recommend(contract, sizings, modeMap);
+        var archDisplay = ThinkingEfforts.FormatModel(policy.Models.Architect, ThinkingEfforts.EffectiveArchitectEffort(policy));
+        var workerDisplay = ThinkingEfforts.FormatModel(policy.Models.Worker, ThinkingEfforts.EffectiveWorkerEffort(policy));
         return new RunEstimate(
             contract.Units.Count,
             totalLines,
@@ -48,7 +50,9 @@ public static class RunEstimator
             recommended,
             reason,
             RoughEstimator.AlgorithmVersion,
-            budgetCap);
+            budgetCap,
+            archDisplay,
+            workerDisplay);
     }
 
     private static ModeEstimate EstimateMode(

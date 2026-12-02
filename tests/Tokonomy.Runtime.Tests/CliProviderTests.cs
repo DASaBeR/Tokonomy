@@ -198,4 +198,22 @@ public sealed class ClaudeCliProviderTests
         Assert.DoesNotContain(ConfigLoader.Validate(new Policy { ArchitectProvider = { Kind = "claude-cli" } }, "policy.yaml"),
             i => i.Message.Contains("architect_provider"));
     }
+
+    [Fact]
+    public async Task Claude_passes_effort_flag_when_set_and_omits_when_null()
+    {
+        var runner = new FakeRunner(Ok(Result));
+        await new ClaudeCliProvider(runner, "claude")
+            .CompleteAsync(new ProviderRequest("claude-opus-5-5", "s", "u", Effort: "medium"), default);
+
+        var args = runner.Spec!.Args.ToList();
+        var idx = args.IndexOf("--effort");
+        Assert.True(idx >= 0);
+        Assert.Equal("medium", args[idx + 1]);
+
+        var unsetRunner = new FakeRunner(Ok(Result));
+        await new ClaudeCliProvider(unsetRunner, "claude")
+            .CompleteAsync(new ProviderRequest("claude-opus-5-5", "s", "u"), default);
+        Assert.DoesNotContain("--effort", unsetRunner.Spec!.Args);
+    }
 }

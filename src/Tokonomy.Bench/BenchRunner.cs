@@ -212,11 +212,18 @@ public sealed class BenchRunner(
         string? note = null;
         var accepted = false;
 
+        var archEffort = ThinkingEfforts.EffectiveArchitectEffort(policy);
+        var workerEffort = ThinkingEfforts.EffectiveWorkerEffort(policy, config.Executors.Executors.GetValueOrDefault(policy.Executors.Default));
+
         ledger.StartRun(new RunRecord
         {
             Id = runId,
             Strategy = arm.Id,
             Mode = arm.Mode?.ToWire(),
+            ArchitectModel = policy.Models.Architect,
+            ArchitectEffort = archEffort,
+            WorkerModel = arm.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
+            WorkerEffort = arm.WorkerIsStrong ? archEffort : workerEffort,
             TaskId = task.Id,
             Repo = task.Repo,
             Status = RunStatus.Planned,
@@ -290,6 +297,8 @@ public sealed class BenchRunner(
                 Mode = arm.Mode,
                 Artifacts = artifacts,
                 WorkerModel = arm.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker,
+                WorkerEffort = arm.WorkerIsStrong ? archEffort : workerEffort,
+                ArchitectEffort = archEffort,
                 UseGates = arm.UseGates,
                 AllowEscalation = arm.AllowEscalation,
                 RawPrompt = arm.RawPrompt,
@@ -634,7 +643,15 @@ public sealed class BenchRunner(
             options.MaxUsd,
             share_plans = options.SharePlans,
             judge = options.Judge,
-            models = new { architect = p.Models.Architect, worker = p.Models.Worker },
+            models = new
+            {
+                architect = p.Models.Architect,
+                architect_effort = ThinkingEfforts.EffectiveArchitectEffort(p) ?? ThinkingEfforts.DefaultDisplay,
+                architect_display = ThinkingEfforts.FormatModel(p.Models.Architect, ThinkingEfforts.EffectiveArchitectEffort(p)),
+                worker = p.Models.Worker,
+                worker_effort = ThinkingEfforts.EffectiveWorkerEffort(p, config.Executors.Executors.GetValueOrDefault(p.Executors.Default)) ?? ThinkingEfforts.DefaultDisplay,
+                worker_display = ThinkingEfforts.FormatModel(p.Models.Worker, ThinkingEfforts.EffectiveWorkerEffort(p, config.Executors.Executors.GetValueOrDefault(p.Executors.Default))),
+            },
             architect_provider = p.ArchitectProvider.Kind,
             executors = new { cheap = p.Executors.Default, strong = p.Executors.Strong },
             temperature = "provider default (not settable through the Claude Code and Antigravity CLIs)",

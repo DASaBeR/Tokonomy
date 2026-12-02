@@ -131,6 +131,10 @@ public sealed class ReportCommand(IAnsiConsole console) : Command<ReportSettings
 
         var run = summary.Run;
         console.MarkupLine($"Task: [bold]{Markup.Escape(run.TaskId)}[/]   Mode: {Markup.Escape(Tokonomy.Runtime.Orchestration.RunReports.FormatModeOrStrategy(run.Mode, run.Strategy))}   Status: {StatusMarkup(run.Status)}");
+        if (!string.IsNullOrWhiteSpace(run.ArchitectModel) || !string.IsNullOrWhiteSpace(run.WorkerModel))
+        {
+            console.MarkupLine($"Models: architect [bold]{Markup.Escape(Tokonomy.Core.Config.ThinkingEfforts.FormatModel(run.ArchitectModel, run.ArchitectEffort))}[/]   worker [bold]{Markup.Escape(Tokonomy.Core.Config.ThinkingEfforts.FormatModel(run.WorkerModel, run.WorkerEffort))}[/]");
+        }
 
         var table = new Table().Border(TableBorder.Rounded).AddColumns("Tier", "Calls", "Input tok", "Output tok", "Cost");
         foreach (var tier in summary.Tiers)

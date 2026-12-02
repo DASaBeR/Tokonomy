@@ -15,6 +15,7 @@ internal sealed class FakeExecutor(params Action<Brief, string>[] script) : IExe
     public ExecutorCapabilities Capabilities { get; } = new() { Headless = true, ModelOverride = true };
 
     public List<(Brief Brief, string? Model)> Calls { get; } = [];
+    public List<(Brief Brief, string? Model, string? Effort)> EffortCalls { get; } = [];
 
     /// <summary>Usage the fake reports on every attempt, like an executor with a usage_format.</summary>
     public IReadOnlyList<WorkerUsage> Usage { get; init; } = [];
@@ -28,9 +29,13 @@ internal sealed class FakeExecutor(params Action<Brief, string>[] script) : IExe
     /// <summary>The session the orchestrator built, when the fake is created through the executor factory.</summary>
     public Tokonomy.Runtime.Executors.ExecutorSession? Session { get; set; }
 
-    public Task<RunResult> RunAsync(Brief brief, string workdir, string? model, TimeSpan timeout, CancellationToken ct)
+    public Task<RunResult> RunAsync(Brief brief, string workdir, string? model, TimeSpan timeout, CancellationToken ct) =>
+        RunAsync(brief, workdir, model, effort: null, timeout, ct);
+
+    public Task<RunResult> RunAsync(Brief brief, string workdir, string? model, string? effort, TimeSpan timeout, CancellationToken ct)
     {
         Calls.Add((brief, model));
+        EffortCalls.Add((brief, model, effort));
         var action = script[Math.Min(_calls++, script.Length - 1)];
         action(brief, workdir);
         return Task.FromResult(new RunResult

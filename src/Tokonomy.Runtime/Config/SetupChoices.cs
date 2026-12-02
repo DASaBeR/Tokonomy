@@ -54,6 +54,8 @@ public sealed record SetupChoices
 
     public required string ArchitectModel { get; init; }
     public required string WorkerModel { get; init; }
+    public string? ArchitectEffort { get; init; }
+    public string? WorkerEffort { get; init; }
 
     /// <summary>When set, the architect writes the acceptance tests and this command runs them.</summary>
     public AcceptanceSetup? Acceptance { get; init; }

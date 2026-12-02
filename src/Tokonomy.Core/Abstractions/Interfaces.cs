@@ -8,6 +8,8 @@ public interface IExecutor
     string Name { get; }
     ExecutorCapabilities Capabilities { get; }
     Task<RunResult> RunAsync(Brief brief, string workdir, string? model, TimeSpan timeout, CancellationToken ct);
+    Task<RunResult> RunAsync(Brief brief, string workdir, string? model, string? effort, TimeSpan timeout, CancellationToken ct) =>
+        RunAsync(brief, workdir, model, timeout, ct);
 }
 
 public interface IGate
@@ -50,7 +52,7 @@ public interface IProvider
     Task<ProviderResponse> CompleteAsync(ProviderRequest request, CancellationToken ct);
 }
 
-public sealed record ProviderRequest(string Model, string System, string User, bool JsonOutput = false)
+public sealed record ProviderRequest(string Model, string System, string User, bool JsonOutput = false, string? Effort = null)
 {
     /// <summary>Optional live progress from a provider that streams its answer (the Claude Code CLI does). Called on a background thread.</summary>
     public Action<ProviderProgress>? OnProgress { get; init; }

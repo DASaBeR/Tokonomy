@@ -24,6 +24,8 @@ public sealed class UserDefaults
     public CustomApi? CheapCustom { get; set; }
     public string ArchitectModel { get; set; } = "";
     public string WorkerModel { get; set; } = "";
+    public string? ArchitectEffort { get; set; }
+    public string? WorkerEffort { get; set; }
 
     public static string DefaultPath { get; } = Path.Combine(Tokonomy.Core.Config.UserDirectory.Path, "defaults.json");
 
@@ -86,6 +88,8 @@ public sealed class UserDefaults
                 CheapCustom = CustomOf(choices.Cheap),
                 ArchitectModel = choices.ArchitectModel,
                 WorkerModel = choices.WorkerModel,
+                ArchitectEffort = choices.ArchitectEffort,
+                WorkerEffort = choices.WorkerEffort,
             }, Json));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

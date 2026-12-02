@@ -63,6 +63,14 @@ public sealed class RunSettings : CommonSettings
     [CommandOption("--merge")]
     [Description("Merge the run branch into your original branch when the run passes, without asking.")]
     public bool Merge { get; init; }
+
+    [CommandOption("--strong-effort <LEVEL>")]
+    [Description("Override models.architect_effort for this run: low, medium, high, xhigh, or max.")]
+    public string? StrongEffort { get; init; }
+
+    [CommandOption("--worker-effort <LEVEL>")]
+    [Description("Override models.worker_effort for this run: low, medium, high, xhigh, or max.")]
+    public string? WorkerEffort { get; init; }
 }
 
 public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Services services) : AsyncCommand<RunSettings>
@@ -334,6 +342,20 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
         }
 
         var mode = Mode.For(modeKind);
+        if (!EffortOverrides.ApplyAndValidate(
+            config,
+            settings.StrongEffort,
+            settings.WorkerEffort,
+            strongModelOverriddenOnCli: false,
+            workerModelOverriddenOnCli: false,
+            willRunStrongExecutor: mode.WorkerIsStrong || !string.IsNullOrWhiteSpace(policy.Executors.Strong),
+            willRunCheapWorker: !mode.WorkerIsStrong,
+            out var effortErr))
+        {
+            Output.Error(console, effortErr!);
+            return (ExitCodes.Usage, null);
+        }
+
         var loadedPrices = Services.LoadPrices(config);
 
         // If a saved plan has no locked-in mode yet (e.g. user quit from `plan` estimate screen) and we are interactive
@@ -351,6 +373,20 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
 
             modeKind = picked.Value;
             mode = Mode.For(picked.Value);
+            if (!EffortOverrides.ApplyAndValidate(
+                config,
+                settings.StrongEffort,
+                settings.WorkerEffort,
+                strongModelOverriddenOnCli: false,
+                workerModelOverriddenOnCli: false,
+                willRunStrongExecutor: mode.WorkerIsStrong || !string.IsNullOrWhiteSpace(policy.Executors.Strong),
+                willRunCheapWorker: !mode.WorkerIsStrong,
+                out var pickedEffortErr))
+            {
+                Output.Error(console, pickedEffortErr!);
+                return (ExitCodes.Usage, null);
+            }
+
             artifacts.SavePlan(plan with { Mode = picked.Value.ToWire(), Strategy = picked.Value.ToWire() });
         }
         else if (settings.ExplainEstimate && !settings.Json)
@@ -378,7 +414,10 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
             Ui.Banner(console, $"run {runId}");
         }
 
-        Ui.Note(console, $"mode {mode.DisplayName} ({mode.Id}) · executor {executorName} · worker {(mode.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker)}");
+        var (effectiveArchEffort, effectiveWorkerEffort) = EffortOverrides.EffectiveEfforts(config);
+        var displayWorkerModel = mode.WorkerIsStrong ? policy.Models.Architect : policy.Models.Worker;
+        var displayWorkerEffort = mode.WorkerIsStrong ? effectiveArchEffort : effectiveWorkerEffort;
+        Ui.Note(console, $"mode {mode.DisplayName} ({mode.Id}) · executor {executorName} · worker {ThinkingEfforts.FormatModel(displayWorkerModel, displayWorkerEffort)}");
 
         if (plan.Readiness is { } readiness && readiness != Tokonomy.Core.Planning.PlanReadiness.Ready)
         {
@@ -431,6 +470,8 @@ public sealed class RunCommand(IAnsiConsole console, IProcessRunner runner, Serv
                 ReportsDir = settings.ReportsDir,
                 Artifacts = artifacts,
                 WorkerModel = workerIsStrong ? policy.Models.Architect : policy.Models.Worker,
+                WorkerEffort = workerIsStrong ? effectiveArchEffort : effectiveWorkerEffort,
+                ArchitectEffort = effectiveArchEffort,
                 UseGates = true,
                 AllowEscalation = true,
                 Prices = Services.LoadPrices(config),

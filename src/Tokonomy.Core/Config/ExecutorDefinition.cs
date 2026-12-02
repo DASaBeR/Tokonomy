@@ -15,6 +15,9 @@ public sealed class ExecutorDefinition
     /// <summary>Extra arguments appended only when a model override is given.</summary>
     public List<string> ModelArgs { get; set; } = [];
 
+    /// <summary>Extra arguments appended when a thinking effort is set (supports <c>{effort}</c> placeholder).</summary>
+    public List<string> EffortArgs { get; set; } = [];
+
     /// <summary>The agent's native instructions file (e.g. AGENTS.md, CLAUDE.md, GEMINI.md).</summary>
     public string BriefFile { get; set; } = "AGENTS.md";
 

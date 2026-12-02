@@ -38,7 +38,9 @@ public static class RoughEstimator
 
         var band = WorkerBands[sizing.Bucket];
         var architectModel = policy.Models.Architect;
+        var architectEffort = ThinkingEfforts.EffectiveArchitectEffort(policy);
         var workerModel = mode == ExecutionMode.Solo ? architectModel : policy.Models.Worker;
+        var workerEffort = mode == ExecutionMode.Solo ? architectEffort : ThinkingEfforts.EffectiveWorkerEffort(policy);
         var maxRetries = Math.Max(0, policy.Escalation.MaxRetriesPerUnit);
         var hasGates = policy.Gates.Count > 0 || policy.Acceptance.Enabled;
         var (gateLowSec, gateHighSec) = hasGates ? (5, 15) : (0, 0);
@@ -80,7 +82,7 @@ public static class RoughEstimator
 
                 lowSec += band.LowSeconds + gateLowSec;
                 highSec += highAttempts * (band.HighSeconds + gateHighSec);
-                assumptions.Add($"{unit.Id} ({sizing.Bucket}): 1–{highAttempts} strong build attempt(s) on {DisplayModel(architectModel)}, no review");
+                assumptions.Add($"{unit.Id} ({sizing.Bucket}): 1–{highAttempts} strong build attempt(s) on {DisplayModel(architectModel, architectEffort)}, no review");
                 break;
             }
 
@@ -99,7 +101,7 @@ public static class RoughEstimator
                 highUsd += revHighUsd;
                 lowSec += revLowSec;
                 highSec += revHighSec;
-                assumptions.Add($"{unit.Id} ({sizing.Bucket}): 1–{highAttempts} cheap attempt(s) + {chunks}-chunk strong comments review");
+                assumptions.Add($"{unit.Id} ({sizing.Bucket}): 1–{highAttempts} cheap attempt(s) on {DisplayModel(workerModel, workerEffort)} + {chunks}-chunk strong comments review on {DisplayModel(architectModel, architectEffort)}");
                 break;
             }
 
@@ -136,7 +138,7 @@ public static class RoughEstimator
                 highSec += 40 + gateHighSec;
 
                 var extraNote = runsExtraTests ? " + extra tests" : "";
-                assumptions.Add($"{unit.Id} ({sizing.Bucket}): low=1 cheap + {chunks}-chunk review{extraNote}; high={highCheapAttempts} cheap + review + strong takeover{extraNote}");
+                assumptions.Add($"{unit.Id} ({sizing.Bucket}): low=1 cheap ({DisplayModel(workerModel, workerEffort)}) + {chunks}-chunk review ({DisplayModel(architectModel, architectEffort)}){extraNote}; high={highCheapAttempts} cheap + review + strong takeover{extraNote}");
                 break;
             }
         }
@@ -236,5 +238,5 @@ public static class RoughEstimator
         return (lowUsd, highUsd, lowSec, highSec, chunks);
     }
 
-    private static string DisplayModel(string model) => string.IsNullOrWhiteSpace(model) ? "<unset>" : model;
+    private static string DisplayModel(string model, string? effort) => ThinkingEfforts.FormatModel(model, effort);
 }

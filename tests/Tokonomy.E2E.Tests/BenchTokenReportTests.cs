@@ -53,11 +53,14 @@ public sealed class BenchTokenReportTests : IDisposable
     [Fact]
     public void The_markdown_report_has_token_columns_and_a_by_model_table()
     {
-        var md = BenchReport.Markdown("b1", [Trial("4", true, 0.5m, new ModelUsage("opus", 2, 40_000, 3_000, 30_000, 0.4m))]);
+        var md = BenchReport.Markdown("b1", [Trial("4", true, 0.5m,
+            new ModelUsage("opus", 2, 40_000, 3_000, 30_000, 0.4m),
+            new ModelUsage("flash", 1, 10_000, 1_000, 0, 0.05m, "medium"))]);
 
         Assert.Contains("Tokens per success", md, StringComparison.Ordinal);
         Assert.Contains("## Tokens by model", md, StringComparison.Ordinal);
-        Assert.Contains("| 4 | opus | 2 | 40k | 30k | 3.0k | $0.4000 |", md, StringComparison.Ordinal);
+        Assert.Contains("| 4 | opus (default) | 2 | 40k | 30k | 3.0k | $0.4000 |", md, StringComparison.Ordinal);
+        Assert.Contains("| 4 | flash (medium) | 1 | 10k | 0 | 1.0k | $0.0500 |", md, StringComparison.Ordinal);
         Assert.Contains("3m 00s", md, StringComparison.Ordinal);
     }
 

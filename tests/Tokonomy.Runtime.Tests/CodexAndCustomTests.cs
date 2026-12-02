@@ -139,4 +139,21 @@ public class CodexAndCustomTests
         Assert.Contains(targets, t => t.Url == "https://api.avalai.ir/v1");
         Assert.Contains(targets, t => t.Id == "codex");
     }
+
+    [Fact]
+    public async Task Codex_provider_passes_reasoning_effort_config_and_rejects_max()
+    {
+        var runner = new ScriptedRunner(([], ScriptedRunner.Done(Events)));
+        await new CodexCliProvider(runner, "codex")
+            .CompleteAsync(new Tokonomy.Core.Abstractions.ProviderRequest("gpt-5.4", "s", "u", Effort: "medium"), default);
+
+        var args = runner.Specs[0].Args.ToList();
+        var idx = args.IndexOf("-c");
+        Assert.True(idx >= 0);
+        Assert.Equal("model_reasoning_effort=medium", args[idx + 1]);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new CodexCliProvider(runner, "codex")
+                .CompleteAsync(new Tokonomy.Core.Abstractions.ProviderRequest("gpt-5.4", "s", "u", Effort: "max"), default));
+    }
 }

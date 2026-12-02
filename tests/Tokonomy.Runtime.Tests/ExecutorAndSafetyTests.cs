@@ -1,6 +1,7 @@
 using System.Collections;
 using Tokonomy.Core.Config;
 using Tokonomy.Core.Model;
+using Tokonomy.Runtime.Config;
 using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Ledger;
 using Tokonomy.Runtime.Orchestration;
@@ -168,6 +169,33 @@ public class ConfigExecutorTests
         Assert.Equal(3, ConfigExecutor.BuildArgs(def, vars, null).Count);
         def.Capabilities.ModelOverride = false;
         Assert.Equal(3, ConfigExecutor.BuildArgs(def, vars, "m").Count);
+    }
+
+    [Fact]
+    public async Task Effort_args_expand_when_set_and_reject_unsupported_executors()
+    {
+        using var tmp = new TempDir();
+        var parsed = ConfigLoader.Load(Scaffolder.Init(tmp.Path, force: false).ConfigDirectory).Executors.Executors;
+
+        var runner = new RecordingRunner();
+        var claudeSub = new ConfigExecutor("claude-code-sub", parsed["claude-code-sub"], Session(Path.Combine(tmp.Path, "logs")), runner);
+        await claudeSub.RunAsync(new Brief { Prompt = "p", Body = "b" }, tmp.Path, "claude-opus-5-5", "medium", TimeSpan.FromMinutes(1), default);
+        Assert.Contains("--effort", runner.Last!.Args);
+        var idx = runner.Last.Args.ToList().IndexOf("--effort");
+        Assert.Equal("medium", runner.Last.Args[idx + 1]);
+
+        await claudeSub.RunAsync(new Brief { Prompt = "p", Body = "b" }, tmp.Path, "claude-opus-5-5", null, TimeSpan.FromMinutes(1), default);
+        Assert.DoesNotContain("--effort", runner.Last.Args);
+
+        var codexExec = new ConfigExecutor("codex", parsed["codex"], Session(Path.Combine(tmp.Path, "logs")), runner);
+        await codexExec.RunAsync(new Brief { Prompt = "p", Body = "b" }, tmp.Path, "gpt-5.4", "xhigh", TimeSpan.FromMinutes(1), default);
+        var cIdx = runner.Last.Args.ToList().IndexOf("-c");
+        Assert.True(cIdx >= 0);
+        Assert.Equal("model_reasoning_effort=xhigh", runner.Last.Args[cIdx + 1]);
+
+        var openCode = new ConfigExecutor("opencode", parsed["opencode"], Session(Path.Combine(tmp.Path, "logs")), runner);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            openCode.RunAsync(new Brief { Prompt = "p", Body = "b" }, tmp.Path, "cheap", "medium", TimeSpan.FromMinutes(1), default));
     }
 }
 

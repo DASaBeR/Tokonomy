@@ -105,9 +105,11 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
                 artifacts.SavePlan(saved with { Mode = picked.Value.ToWire(), Strategy = picked.Value.ToWire() });
             }
 
-            var arch = config.Policy.Models.Architect;
-            var worker = picked.Value == ExecutionMode.Solo ? arch : config.Policy.Models.Worker;
-            ledger.SetRunContext(runId, picked.Value.ToWire(), arch, worker, config.Policy.ExtraTests);
+            var (arch, archEffort) = EffortOverrides.EffectiveArchitect(config.Policy);
+            var (workerModel, workerEffort) = picked.Value == ExecutionMode.Solo
+                ? (arch, archEffort)
+                : EffortOverrides.EffectiveWorker(config);
+            ledger.SetRunContext(runId, picked.Value.ToWire(), arch, workerModel, config.Policy.ExtraTests, archEffort, workerEffort);
             return (picked, false);
         }
 
@@ -198,6 +200,8 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         }
 
         var prices = Services.LoadPrices(config);
+        var (resolvedArchModel, archEffort) = EffortOverrides.EffectiveArchitect(config.Policy);
+        var (resolvedWorkerModel, workerEffort) = EffortOverrides.EffectiveWorker(config);
         var runId = RunArtifacts.NewRunId(DateTimeOffset.UtcNow);
         using var ledger = new SqliteLedger(config.LedgerPath);
         ledger.StartRun(new RunRecord
@@ -205,8 +209,10 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
             Id = runId,
             Strategy = effectiveMode.ToWire(),
             Mode = chosenMode?.ToWire(),
-            ArchitectModel = models.Architect,
-            WorkerModel = workerIsStrong ? models.Architect : models.Worker,
+            ArchitectModel = resolvedArchModel,
+            ArchitectEffort = archEffort,
+            WorkerModel = workerIsStrong ? resolvedArchModel : resolvedWorkerModel,
+            WorkerEffort = workerIsStrong ? archEffort : workerEffort,
             ExtraTests = config.Policy.ExtraTests,
             TaskId = Slug(settings.Task),
             Repo = config.RepoRoot,
@@ -220,20 +226,21 @@ public sealed partial class PlanCommand(IAnsiConsole console, IProcessRunner run
         {
             var provider = services.ProviderFactory(config, prices);
             var canAsk = !settings.Json && !settings.NoQuestions && Ui.IsInteractive(console);
+            var planningLabel = $"{Tokonomy.Core.Config.ThinkingEfforts.FormatModel(resolvedArchModel, archEffort)} is planning (a few minutes; a big project can take 10+)";
             if (canAsk)
             {
                 // Questions are prompts, which cannot run inside a spinner, so each architect call spins on its own.
-                var spinning = new SpinningProvider(provider, console, $"{models.Architect} is planning (a few minutes; a big project can take 10+)");
-                planned = await TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, spinning, models.Architect, ledger, git, cancellationToken,
+                var spinning = new SpinningProvider(provider, console, planningLabel);
+                planned = await TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, spinning, resolvedArchModel, ledger, git, cancellationToken,
                     config.Policy.Acceptance, ClarifyPrompt.For(console), config.Policy, stage => Ui.Note(console, stage));
             }
             else
             {
                 planned = !settings.Json
-                    ? await Ui.SpinAsync(console, $"{models.Architect} is planning (a few minutes; a big project can take 10+)", () =>
-                        TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, provider, models.Architect, ledger, git, cancellationToken, config.Policy.Acceptance,
+                    ? await Ui.SpinAsync(console, planningLabel, () =>
+                        TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, provider, resolvedArchModel, ledger, git, cancellationToken, config.Policy.Acceptance,
                             policy: config.Policy))
-                    : await TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, provider, models.Architect, ledger, git, cancellationToken, config.Policy.Acceptance,
+                    : await TaskPlanning.PlanAsync(true, settings.Task, config.RepoRoot, baseSha, runId, provider, resolvedArchModel, ledger, git, cancellationToken, config.Policy.Acceptance,
                         policy: config.Policy);
             }
         }

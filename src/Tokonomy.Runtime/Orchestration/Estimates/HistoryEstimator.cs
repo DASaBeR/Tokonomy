@@ -51,13 +51,15 @@ public static class HistoryEstimator
         }
 
         var architectModel = policy.Models.Architect;
+        var architectEffort = ThinkingEfforts.EffectiveArchitectEffort(policy);
         var workerModel = mode == ExecutionMode.Solo ? architectModel : policy.Models.Worker;
+        var workerEffort = mode == ExecutionMode.Solo ? architectEffort : ThinkingEfforts.EffectiveWorkerEffort(policy);
         var extraTestsWire = mode == ExecutionMode.Supervise
             ? RoughEstimator.ResolveExtraTests(policy, extraTestsOverride).ToWire()
             : null;
 
         var normalizedRepo = NormalizeRepo(repoRoot);
-        var matching = raw.Where(s => MatchesSimilarity(s, mode, architectModel, workerModel, sizing.Language, extraTestsWire)).ToList();
+        var matching = raw.Where(s => MatchesSimilarity(s, mode, architectModel, architectEffort, workerModel, workerEffort, sizing.Language, extraTestsWire)).ToList();
         if (matching.Count == 0)
         {
             return HistoryUnitStats.Empty;
@@ -184,7 +186,9 @@ public static class HistoryEstimator
         HistoricalUnitSample s,
         ExecutionMode mode,
         string architectModel,
+        string? architectEffort,
         string workerModel,
+        string? workerEffort,
         string language,
         string? extraTestsWire)
     {
@@ -194,8 +198,18 @@ public static class HistoryEstimator
             return false;
         }
 
+        if (!EffortMatches(s.ArchitectEffort, architectEffort))
+        {
+            return false;
+        }
+
         if (mode != ExecutionMode.Solo && !string.IsNullOrWhiteSpace(workerModel) && !string.IsNullOrWhiteSpace(s.WorkerModel)
             && !string.Equals(s.WorkerModel, workerModel, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (mode != ExecutionMode.Solo && !EffortMatches(s.WorkerEffort, workerEffort))
         {
             return false;
         }
@@ -215,6 +229,12 @@ public static class HistoryEstimator
         }
 
         return true;
+    }
+
+    private static bool EffortMatches(string? sampleEffort, string? targetEffort)
+    {
+        static string? Norm(string? e) => string.IsNullOrWhiteSpace(e) ? null : e.Trim().ToLowerInvariant();
+        return string.Equals(Norm(sampleEffort), Norm(targetEffort), StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsValidForAverage(HistoricalUnitSample s) =>

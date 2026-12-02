@@ -143,7 +143,9 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
 
                 var usesStrongWorker = isBugFixUnit || mode.WorkerIsStrong;
                 var workerExecutor = usesStrongWorker ? ctx.StrongExecutor : ctx.Executor;
-                var workerModel = usesStrongWorker ? RunOrchestrator.ArchitectModelForMode(request) : (request.WorkerModel ?? policy.Models.Worker);
+                var (workerModel, workerEffort) = usesStrongWorker
+                    ? RunOrchestrator.EffectiveStrongWorker(request)
+                    : RunOrchestrator.EffectiveWorker(request);
                 var briefFileName = usesStrongWorker && request.StrongExecutor is not null ? request.StrongExecutor.BriefFile : request.Executor.BriefFile;
 
                 var brief = BriefWriter.Compile(new BriefInput
@@ -167,10 +169,10 @@ internal sealed class UnitStepLoop(RunOrchestrator orchestrator)
 
                 await ctx.Watch.BeforeAttemptAsync(ct);
                 ctx.Observer.AttemptStarted(unit, state.Attempts);
-                var run = await workerExecutor.RunAsync(brief, workspace.Path, workerModel,
+                var run = await workerExecutor.RunAsync(brief, workspace.Path, workerModel, workerEffort,
                     TimeSpan.FromSeconds(policy.Escalation.WorkerTimeoutSeconds), linked.Token);
                 orchestrator.RecordWorkerUsageForMode(request.RunId, unit.Id, run, ctx.Budget, request.Prices,
-                    usesStrongWorker ? CallPurposes.BugFix : null, isBugFixUnit);
+                    usesStrongWorker ? CallPurposes.BugFix : null, isBugFixUnit, workerEffort);
 
                 run = await RunOrchestrator.InspectAttemptForModeAsync(ctx.Watch, run, artifacts, brief.Label, ct);
                 var violated = run.Fault is { Kind: WorkerFaultKind.WorkspaceViolation };

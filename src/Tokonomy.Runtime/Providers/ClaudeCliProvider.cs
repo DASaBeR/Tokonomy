@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Tokonomy.Core.Net;
 using Tokonomy.Core.Abstractions;
+using Tokonomy.Core.Config;
 using Tokonomy.Core.Model;
 using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Process;
@@ -44,6 +45,16 @@ public sealed class ClaudeCliProvider(IProcessRunner runner, string command = "c
             if (!string.IsNullOrWhiteSpace(request.Model))
             {
                 args.AddRange(["--model", request.Model]);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Effort))
+            {
+                if (!ThinkingEfforts.TryParse(request.Effort, out var effort) || effort is null)
+                {
+                    throw new InvalidOperationException($"Unsupported thinking effort '{request.Effort}' for Claude Code.");
+                }
+
+                args.AddRange(["--effort", effort]);
             }
 
             var proxy = ProxySettings.Current.ForProvider("claude");

@@ -482,6 +482,10 @@ internal static class Ui
 
         console.WriteLine();
         console.MarkupLine($"[bold]Plan:[/] {estimate.UnitCount} unit(s), about {estimate.EstimatedChangedLines} changed lines, {Markup.Escape(riskSummary)}");
+        if (!string.IsNullOrWhiteSpace(estimate.ArchitectDisplay) || !string.IsNullOrWhiteSpace(estimate.WorkerDisplay))
+        {
+            console.MarkupLine($"[grey]Models:[/] architect {Markup.Escape(estimate.ArchitectDisplay)} · worker {Markup.Escape(estimate.WorkerDisplay)}");
+        }
 
         var table = new Table().Border(TableBorder.Rounded).BorderStyle(Style.Parse("grey"));
         table.AddColumn("Mode");

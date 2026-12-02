@@ -27,7 +27,9 @@ Commands find `.tokonomy/` by searching upward from the current directory, or ta
 ```yaml
 models:
   architect: ""                # strong model id at the provider
+  # architect_effort: medium   # optional: low | medium | high | xhigh | max (unset = provider default)
   worker: ""                   # cheap model, passed to the executor as a model override
+  # worker_effort: medium      # optional: low | medium | high | xhigh | max (unset = provider default)
 
 provider:
   base_url: https://openrouter.ai/api/v1   # any OpenAI-compatible endpoint
@@ -251,12 +253,13 @@ executors:
       proxy_routable: true                 # LLM traffic can be pointed at Tokonomy's metering proxy
 ```
 
-Placeholders in `cmd`, `model_args`, `env` and `files`:
+Placeholders in `cmd`, `model_args`, `effort_args`, `env` and `files`:
 
 | Placeholder | Value |
 |---|---|
 | `{prompt}` | Short fixed instruction pointing at the brief file |
 | `{model}` | Worker model (architect model in `solo` mode or `direct` baseline) |
+| `{effort}` | Thinking effort (`effort_args` is appended only when an effort is set) |
 | `{workdir}` | Worktree path |
 | `{proxy_url}` | Metering proxy, OpenAI-style base ending in `/v1` |
 | `{proxy_root}` | Metering proxy origin, for clients that append `/v1/...` (e.g. `ANTHROPIC_BASE_URL`) |
@@ -327,7 +330,17 @@ The tests are only as good as the architect's plan, and they are the architect's
 
 ## Connections: any model from any provider
 
-The strong model (`models.architect`) and the cheap model (`models.worker`) are connected independently.
+The strong model (`models.architect`) and the cheap model (`models.worker`) are connected independently, and each role has an optional thinking effort (`models.architect_effort`, `models.worker_effort`; CLI overrides `--strong-effort` and `--worker-effort` on `run`, `build`, and `bench`):
+
+| Connection / Executor | Supported effort levels | How Tokonomy passes it |
+|---|---|---|
+| `claude-cli` / `claude-code-sub` / `claude-code` | `low`, `medium`, `high`, `xhigh`, `max` | `--effort <level>` (`effort_args: ["--effort", "{effort}"]`) |
+| `agy-cli` / `antigravity` | `low`, `medium`, `high`, `xhigh` | Encoded in the model id suffix (`<model>-<level>`, e.g. `gemini-4-hydrogen-medium`); setting both a suffix in the id and `*_effort` in `policy.yaml` is a config error |
+| `codex-cli` / `codex` | `low`, `medium`, `high`, `xhigh` | `-c model_reasoning_effort=<level>` |
+| OpenAI-compatible `api` (strong role) | `low`, `medium`, `high`, `xhigh` | `reasoning_effort` request field |
+| `opencode` (or custom executor without `effort_args`) | none | Setting `worker_effort` / `--worker-effort` is a config/usage error (never silently ignored) |
+
+Unset effort uses the provider's default (shown as `default` in estimates, reports, and manifests). Setting a level a connection cannot honour is always a config or CLI error.
 
 | Role | Connection | Config |
 |---|---|---|

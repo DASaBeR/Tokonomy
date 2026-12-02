@@ -59,14 +59,17 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
 
     public ExecutorCapabilities Capabilities => definition.Capabilities;
 
-    public async Task<RunResult> RunAsync(Brief brief, string workdir, string? model, TimeSpan timeout, CancellationToken ct)
+    public Task<RunResult> RunAsync(Brief brief, string workdir, string? model, TimeSpan timeout, CancellationToken ct) =>
+        RunAsync(brief, workdir, model, effort: null, timeout, ct);
+
+    public async Task<RunResult> RunAsync(Brief brief, string workdir, string? model, string? effort, TimeSpan timeout, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(brief);
         var restore = new List<(string Relative, string? Original)>();
         RunResult result;
         try
         {
-            result = await RunCoreAsync(brief, workdir, model, timeout, restore, ct);
+            result = await RunCoreAsync(brief, workdir, model, effort, timeout, restore, ct);
         }
         catch (WorktreeEscapeException ex)
         {
@@ -99,12 +102,39 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
     }
 
     private async Task<RunResult> RunCoreAsync(
-        Brief brief, string workdir, string? model, TimeSpan timeout, List<(string Relative, string? Original)> restore, CancellationToken ct)
+        Brief brief, string workdir, string? model, string? effort, TimeSpan timeout, List<(string Relative, string? Original)> restore, CancellationToken ct)
     {
+        var effectiveModel = model;
+        string? effectiveEffort = null;
+        if (IsAgy(definition))
+        {
+            effectiveModel = ThinkingEfforts.ResolveAgyForCall(model, effort);
+            // Agy encodes effort in {model}; never pass a separate effort flag.
+        }
+        else if (!string.IsNullOrWhiteSpace(effort))
+        {
+            if (!ThinkingEfforts.TryParse(effort, out effectiveEffort) || effectiveEffort is null)
+            {
+                throw new InvalidOperationException($"Unsupported thinking effort '{effort}'.");
+            }
+
+            if (definition.EffortArgs.Count == 0)
+            {
+                throw new InvalidOperationException(ThinkingEfforts.UnsupportedExecutorEffortMessage(Name, definition));
+            }
+
+            if (ThinkingEfforts.ExecutorCli(definition) == "codex" &&
+                !ThinkingEfforts.CodexLevels.Contains(effectiveEffort, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException($"Executor '{Name}' does not support thinking effort '{effectiveEffort}' (supported: {string.Join(", ", ThinkingEfforts.CodexLevels)}).");
+            }
+        }
+
         var vars = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["prompt"] = brief.Prompt,
-            ["model"] = model ?? "",
+            ["model"] = effectiveModel ?? "",
+            ["effort"] = effectiveEffort ?? "",
             ["workdir"] = workdir,
             ["proxy_url"] = session.ProxyUrl,
             ["proxy_root"] = session.ProxyRoot,
@@ -145,7 +175,7 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
                 WorktreeGuard.WriteAllText(workdir, relative, ShellAccess.ApplyToFile(definition, relative, Substitute(template, vars), grant));
             }
 
-            var args = IsolateWorkerSettings(definition, ShellAccess.Apply(definition, BuildArgs(definition, vars, model), grant));
+            var args = IsolateWorkerSettings(definition, ShellAccess.Apply(definition, BuildArgs(definition, vars, effectiveModel, effectiveEffort), grant));
             if (ProxyIdOf(definition) == "claude")
             {
                 Directory.CreateDirectory(session.LogDirectory);
@@ -198,9 +228,9 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
 
             if (agy is not null)
             {
-                var report = AgyRunParser.Parse(stdoutText, model);
+                var report = AgyRunParser.Parse(stdoutText, effectiveModel);
                 var fault = AgyRunInterpreter.Evaluate(
-                    report, outcome.ExitCode, outcome.Stderr, model, definition.VerifyModel, workdir, agy.AllowedCommands, agy.DeniedPaths,
+                    report, outcome.ExitCode, outcome.Stderr, effectiveModel, definition.VerifyModel, workdir, agy.AllowedCommands, agy.DeniedPaths,
                     allowAllCommands: grant.All || (grant.Commands.Count > 0 && ShellAccess.Enforcement(definition) == ShellEnforcement.UnitWideWithAudit));
                 // Antigravity cannot refuse a single command, so the approved list is checked after the attempt.
                 if (fault is null)
@@ -249,9 +279,9 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
                 StdoutPath = stdout,
                 StderrPath = stderr,
                 // The log is redacted; if that ever damaged the JSON, the unredacted tail still holds the usage.
-                Usage = ReadUsage(definition.UsageFormat, stdoutText, model) is { Count: > 0 } fromLog
+                Usage = ReadUsage(definition.UsageFormat, stdoutText, effectiveModel) is { Count: > 0 } fromLog
                     ? fromLog
-                    : ReadUsage(definition.UsageFormat, outcome.Stdout, model),
+                    : ReadUsage(definition.UsageFormat, outcome.Stdout, effectiveModel),
                 // A non-zero exit is a failed run even if some files changed; never let the gates talk it into an accept.
                 Fault = !outcome.TimedOut && outcome.ExitCode != 0
                     ? new WorkerFault(WorkerFaultKind.ProcessFailed, $"exit code {outcome.ExitCode}: {CommandGate.Tail(outcome.Stderr, 400)}")
@@ -402,12 +432,17 @@ public sealed class ConfigExecutor(string name, ExecutorDefinition definition, E
         };
     }
 
-    internal static List<string> BuildArgs(ExecutorDefinition definition, IReadOnlyDictionary<string, string> vars, string? model)
+    internal static List<string> BuildArgs(ExecutorDefinition definition, IReadOnlyDictionary<string, string> vars, string? model, string? effort = null)
     {
         var args = definition.Cmd.Select(a => Substitute(a, vars)).ToList();
         if (!string.IsNullOrEmpty(model) && definition.Capabilities.ModelOverride)
         {
             args.AddRange(definition.ModelArgs.Select(a => Substitute(a, vars)));
+        }
+
+        if (!string.IsNullOrWhiteSpace(effort) && definition.EffortArgs.Count > 0)
+        {
+            args.AddRange(definition.EffortArgs.Select(a => Substitute(a, vars)));
         }
 
         return args;

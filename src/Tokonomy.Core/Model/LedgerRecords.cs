@@ -45,7 +45,9 @@ public sealed record RunRecord
     public required string Strategy { get; init; }
     public string? Mode { get; init; }
     public string? ArchitectModel { get; init; }
+    public string? ArchitectEffort { get; init; }
     public string? WorkerModel { get; init; }
+    public string? WorkerEffort { get; init; }
     public string? ExtraTests { get; init; }
     public required string TaskId { get; init; }
     public required string Repo { get; init; }
@@ -63,6 +65,7 @@ public sealed record LlmCallRecord
     public string? UnitId { get; init; }
     public required LlmRole Role { get; init; }
     public required string Model { get; init; }
+    public string? Effort { get; init; }
     public long InputTokens { get; init; }
     public long OutputTokens { get; init; }
     public long CachedTokens { get; init; }
@@ -242,8 +245,8 @@ public sealed record BenchResultRecord
     public long TotalTokens => InputTokens + OutputTokens;
 }
 
-/// <summary>What one model used in one run: calls, tokens and cost.</summary>
-public sealed record ModelUsage(string Model, int Calls, long InputTokens, long OutputTokens, long CachedTokens, decimal Usd);
+/// <summary>What one model (at an effort level) used in one run: calls, tokens and cost.</summary>
+public sealed record ModelUsage(string Model, int Calls, long InputTokens, long OutputTokens, long CachedTokens, decimal Usd, string? Effort = null);
 
 /// <summary>Aggregated view used by <c>tokonomy report</c>.</summary>
 public sealed record RunSummary

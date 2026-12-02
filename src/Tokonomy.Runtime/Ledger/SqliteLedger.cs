@@ -40,7 +40,7 @@ public interface ILedger
     /// <summary>Recorded spend attributed to one unit in a run (model calls recorded with that unit id).</summary>
     decimal GetUnitSpend(string runId, string unitId);
 
-    void SetRunContext(string runId, string? mode, string? architectModel, string? workerModel, string? extraTests);
+    void SetRunContext(string runId, string? mode, string? architectModel, string? workerModel, string? extraTests, string? architectEffort = null, string? workerEffort = null);
     void RecordUnitEstimate(string runId, string unitId, string name, UnitEstimateRecord estimate);
     UnitEstimateRecord? GetUnitEstimate(string runId, string unitId);
     IReadOnlyList<HistoricalUnitSample> ListHistoricalUnitSamples(string mode, string sizeBucket, string? language);
@@ -224,6 +224,12 @@ public sealed class SqliteLedger : ILedger, IDisposable
         ALTER TABLE units ADD COLUMN estimate_method TEXT;
         ALTER TABLE units ADD COLUMN algorithm_version TEXT;
         """,
+        // v8: thinking effort per run and per LLM call (P7.5).
+        """
+        ALTER TABLE runs ADD COLUMN architect_effort TEXT;
+        ALTER TABLE runs ADD COLUMN worker_effort TEXT;
+        ALTER TABLE llm_calls ADD COLUMN effort TEXT;
+        """,
     ];
 
     private readonly SqliteConnection _connection;
@@ -249,16 +255,18 @@ public sealed class SqliteLedger : ILedger, IDisposable
         ArgumentNullException.ThrowIfNull(run);
         Execute(
             """
-            INSERT INTO runs(id, strategy, mode, architect_model, worker_model, extra_tests, task_id, repo, base_sha, status, started, cost_source)
-            VALUES($id, $s, $m, $am, $wm, $et, $t, $r, $b, $st, $start, $cs)
+            INSERT INTO runs(id, strategy, mode, architect_model, worker_model, architect_effort, worker_effort, extra_tests, task_id, repo, base_sha, status, started, cost_source)
+            VALUES($id, $s, $m, $am, $wm, $ae, $we, $et, $t, $r, $b, $st, $start, $cs)
             """,
             ("$id", run.Id), ("$s", run.Strategy), ("$m", run.Mode),
-            ("$am", run.ArchitectModel), ("$wm", run.WorkerModel), ("$et", run.ExtraTests),
+            ("$am", run.ArchitectModel), ("$wm", run.WorkerModel),
+            ("$ae", run.ArchitectEffort), ("$we", run.WorkerEffort),
+            ("$et", run.ExtraTests),
             ("$t", run.TaskId), ("$r", run.Repo), ("$b", run.BaseSha),
             ("$st", run.Status.ToString()), ("$start", Iso(run.Started)), ("$cs", run.CostSource.ToString()));
     }
 
-    public void SetRunContext(string runId, string? mode, string? architectModel, string? workerModel, string? extraTests) =>
+    public void SetRunContext(string runId, string? mode, string? architectModel, string? workerModel, string? extraTests, string? architectEffort = null, string? workerEffort = null) =>
         Execute(
             """
             UPDATE runs
@@ -266,10 +274,12 @@ public sealed class SqliteLedger : ILedger, IDisposable
                 strategy = COALESCE($m, strategy),
                 architect_model = COALESCE($am, architect_model),
                 worker_model = COALESCE($wm, worker_model),
+                architect_effort = COALESCE($ae, architect_effort),
+                worker_effort = COALESCE($we, worker_effort),
                 extra_tests = COALESCE($et, extra_tests)
             WHERE id = $id
             """,
-            ("$m", mode), ("$am", architectModel), ("$wm", workerModel), ("$et", extraTests), ("$id", runId));
+            ("$m", mode), ("$am", architectModel), ("$wm", workerModel), ("$ae", architectEffort), ("$we", workerEffort), ("$et", extraTests), ("$id", runId));
 
     public void RecordUnitEstimate(string runId, string unitId, string name, UnitEstimateRecord estimate)
     {
@@ -340,7 +350,8 @@ public sealed class SqliteLedger : ILedger, IDisposable
                    COALESCE((SELECT SUM(c.usd_micros) FROM llm_calls c WHERE c.run_id = u.run_id AND c.unit_id = u.id), 0),
                    COALESCE((SELECT MAX(CASE WHEN c.source = 'Unknown' THEN 1 ELSE 0 END) FROM llm_calls c WHERE c.run_id = u.run_id AND c.unit_id = u.id), 0),
                    COALESCE((SELECT SUM(a.duration_ms) FROM attempts a WHERE a.run_id = u.run_id AND a.unit_id = u.id), 0)
-                   + COALESCE((SELECT SUM(g.duration_ms) FROM gate_results g JOIN attempts a ON a.id = g.attempt_id WHERE a.run_id = u.run_id AND a.unit_id = u.id), 0)
+                   + COALESCE((SELECT SUM(g.duration_ms) FROM gate_results g JOIN attempts a ON a.id = g.attempt_id WHERE a.run_id = u.run_id AND a.unit_id = u.id), 0),
+                   r.architect_effort, r.worker_effort
             FROM units u
             JOIN runs r ON r.id = u.run_id
             WHERE {string.Join(" AND ", clauses)}
@@ -367,7 +378,9 @@ public sealed class SqliteLedger : ILedger, IDisposable
                 reader.GetInt32(12),
                 FromMicros(reader.GetInt64(13)),
                 reader.GetInt64(14) == 1,
-                reader.GetInt64(15)));
+                reader.GetInt64(15),
+                reader.IsDBNull(16) ? null : reader.GetString(16),
+                reader.IsDBNull(17) ? null : reader.GetString(17)));
         }
 
         return list;
@@ -461,9 +474,9 @@ public sealed class SqliteLedger : ILedger, IDisposable
         reader.Close();
         using var usage = Command(
             """
-            SELECT c.run_id, c.model, COUNT(*), SUM(c.input_tokens), SUM(c.output_tokens), SUM(c.cached_tokens), SUM(c.usd_micros)
+            SELECT c.run_id, c.model, c.effort, COUNT(*), SUM(c.input_tokens), SUM(c.output_tokens), SUM(c.cached_tokens), SUM(c.usd_micros)
             FROM llm_calls c JOIN bench_results b ON b.run_id = c.run_id
-            WHERE b.bench_id = $b GROUP BY c.run_id, c.model ORDER BY c.run_id, c.model
+            WHERE b.bench_id = $b GROUP BY c.run_id, c.model, c.effort ORDER BY c.run_id, c.model, c.effort
             """,
             ("$b", benchId));
         using var rows = usage.ExecuteReader();
@@ -476,7 +489,14 @@ public sealed class SqliteLedger : ILedger, IDisposable
                 byRun[runId] = models = [];
             }
 
-            models.Add(new ModelUsage(rows.GetString(1), rows.GetInt32(2), rows.GetInt64(3), rows.GetInt64(4), rows.GetInt64(5), FromMicros(rows.GetInt64(6))));
+            models.Add(new ModelUsage(
+                rows.GetString(1),
+                rows.GetInt32(3),
+                rows.GetInt64(4),
+                rows.GetInt64(5),
+                rows.GetInt64(6),
+                FromMicros(rows.GetInt64(7)),
+                rows.IsDBNull(2) ? null : rows.GetString(2)));
         }
 
         rows.Close();
@@ -488,10 +508,11 @@ public sealed class SqliteLedger : ILedger, IDisposable
         ArgumentNullException.ThrowIfNull(call);
         Execute(
             """
-            INSERT INTO llm_calls(run_id, unit_id, role, model, input_tokens, output_tokens, cached_tokens, usd_micros, source, purpose)
-            VALUES($run, $unit, $role, $model, $in, $out, $cached, $usd, $src, $purpose)
+            INSERT INTO llm_calls(run_id, unit_id, role, model, effort, input_tokens, output_tokens, cached_tokens, usd_micros, source, purpose)
+            VALUES($run, $unit, $role, $model, $effort, $in, $out, $cached, $usd, $src, $purpose)
             """,
             ("$run", call.RunId), ("$unit", call.UnitId), ("$role", call.Role.ToString()), ("$model", call.Model),
+            ("$effort", call.Effort),
             ("$in", call.InputTokens), ("$out", call.OutputTokens), ("$cached", call.CachedTokens),
             ("$usd", ToMicros(call.Usd)), ("$src", call.Source.ToString()), ("$purpose", call.Purpose));
 
@@ -964,7 +985,7 @@ public sealed class SqliteLedger : ILedger, IDisposable
             $"""
             SELECT r.id, r.strategy, r.task_id, r.repo, r.base_sha, r.status, r.started, r.ended, r.cost_source,
                    COALESCE((SELECT SUM(usd_micros) FROM llm_calls c WHERE c.run_id = r.id), 0), r.mode,
-                   r.architect_model, r.worker_model, r.extra_tests
+                   r.architect_model, r.worker_model, r.extra_tests, r.architect_effort, r.worker_effort
             FROM runs r {where} ORDER BY r.started DESC LIMIT $limit
             """,
             [.. args, ("$limit", limit)]);
@@ -978,7 +999,9 @@ public sealed class SqliteLedger : ILedger, IDisposable
                 Strategy = reader.GetString(1),
                 Mode = reader.IsDBNull(10) ? null : reader.GetString(10),
                 ArchitectModel = reader.IsDBNull(11) ? null : reader.GetString(11),
+                ArchitectEffort = reader.IsDBNull(14) ? null : reader.GetString(14),
                 WorkerModel = reader.IsDBNull(12) ? null : reader.GetString(12),
+                WorkerEffort = reader.IsDBNull(15) ? null : reader.GetString(15),
                 ExtraTests = reader.IsDBNull(13) ? null : reader.GetString(13),
                 TaskId = reader.GetString(2),
                 Repo = reader.GetString(3),

@@ -65,11 +65,28 @@ public static class TaskPlanning
             };
         }
 
-        var planner = new Planner(Tokonomy.Runtime.Providers.GuardedProvider.Wrap(provider)!, architectModel);
+        var resolvedModel = architectModel;
+        string? effectiveEffort = null;
+        if (policy is not null)
+        {
+            if (!ThinkingEfforts.TryResolveArchitectProvider(
+                policy.ArchitectProvider,
+                architectModel,
+                policy.Models.ArchitectEffort,
+                allowRewriteAgySuffix: true,
+                out resolvedModel,
+                out effectiveEffort,
+                out var effortError))
+            {
+                throw new InvalidOperationException(effortError);
+            }
+        }
+
+        var planner = new Planner(Tokonomy.Runtime.Providers.GuardedProvider.Wrap(provider)!, resolvedModel, effectiveEffort);
         try
         {
             var result = await planner.PlanAsync(task, inventory.Context, ct, acceptance, clarifier, options);
-            var (usd, estimated, byPurpose) = Record(ledger, runId, result.Calls, result.Purposes);
+            var (usd, estimated, byPurpose) = Record(ledger, runId, result.Calls, result.Purposes, effectiveEffort);
             return new PlannedTask(result.Contract, usd, estimated)
             {
                 Assessment = result.Assessment,
@@ -81,13 +98,13 @@ public static class TaskPlanning
         }
         catch (PlanningException ex)
         {
-            Record(ledger, runId, ex.Calls, ex.Purposes);
+            Record(ledger, runId, ex.Calls, ex.Purposes, effectiveEffort);
             throw;
         }
     }
 
     private static (decimal Usd, bool Estimated, Dictionary<string, decimal> ByPurpose) Record(
-        ILedger ledger, string runId, IReadOnlyList<ProviderResponse> calls, IReadOnlyList<string> purposes)
+        ILedger ledger, string runId, IReadOnlyList<ProviderResponse> calls, IReadOnlyList<string> purposes, string? effort)
     {
         decimal total = 0;
         var estimated = false;
@@ -104,6 +121,7 @@ public static class TaskPlanning
                 RunId = runId,
                 Role = LlmRole.Architect,
                 Model = call.Model,
+                Effort = effort,
                 InputTokens = call.InputTokens,
                 OutputTokens = call.OutputTokens,
                 CachedTokens = call.CachedTokens,

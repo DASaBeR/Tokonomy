@@ -70,4 +70,6 @@ public sealed record HistoricalUnitSample(
     int Takeovers,
     decimal Usd,
     bool HasUnknownCost,
-    long DurationMs);
+    long DurationMs,
+    string? ArchitectEffort = null,
+    string? WorkerEffort = null);

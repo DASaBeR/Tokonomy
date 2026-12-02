@@ -31,8 +31,14 @@ public sealed record RunRequest
     public required RunArtifacts Artifacts { get; init; }
     public string? WorkerModel { get; init; }
 
+    /// <summary>Optional thinking effort override for cheap-worker calls. Defaults to <c>models.worker_effort</c>.</summary>
+    public string? WorkerEffort { get; init; }
+
     /// <summary>Model for takeovers. Defaults to <c>models.architect</c>.</summary>
     public string? ArchitectModel { get; init; }
+
+    /// <summary>Optional thinking effort override for strong-model calls. Defaults to <c>models.architect_effort</c>.</summary>
+    public string? ArchitectEffort { get; init; }
 
     /// <summary>Selected execution mode (<c>solo</c>, <c>review</c>, <c>supervise</c>). Null is used only by bench baseline arms (<c>direct</c>, <c>cheap-alone</c>) and non-mode tests.</summary>
     public ExecutionMode? Mode { get; init; }
@@ -230,12 +236,12 @@ public sealed partial class RunOrchestrator(
 
         using var heldLock = runLock;
         ledger.SetRunStatus(request.RunId, RunStatus.Running);
+        var (archModel, archEffort) = EffectiveArchitect(request);
+        var (workModel, workEffort) = request.Mode == ExecutionMode.Solo ? (archModel, archEffort) : EffectiveWorker(request);
         if (request.Mode is { } activeMode)
         {
             var extraTestsWire = Estimates.RoughEstimator.ResolveExtraTests(policy, request.ExtraTests).ToWire();
-            var archModel = request.ArchitectModel ?? policy.Models.Architect;
-            var workModel = activeMode == ExecutionMode.Solo ? archModel : (request.WorkerModel ?? policy.Models.Worker);
-            ledger.SetRunContext(request.RunId, activeMode.ToWire(), archModel, workModel, extraTestsWire);
+            ledger.SetRunContext(request.RunId, activeMode.ToWire(), archModel, workModel, extraTestsWire, archEffort, workEffort);
             var estimate = Estimates.RunEstimator.Estimate(
                 request.Contract, policy, request.Prices, ledger, request.RepoRoot, request.AlreadySpentUsd, request.ExtraTests);
             var modeEstimate = estimate.Modes[activeMode];
@@ -254,6 +260,10 @@ public sealed partial class RunOrchestrator(
                         ue.AlgorithmVersion));
                 }
             }
+        }
+        else
+        {
+            ledger.SetRunContext(request.RunId, null, archModel, workModel, null, archEffort, workEffort);
         }
         // max_usd_per_task caps the whole task (planning and every earlier run included); max_usd_per_run caps what this one
         // run may add on top of what was already spent. The tighter of the two applies.
@@ -391,7 +401,7 @@ public sealed partial class RunOrchestrator(
         string? dependencies = null;
         try
         {
-            proxy = await StartProxyAsync(request, budget, observer);
+            proxy = await StartProxyAsync(request, budget, observer, workEffort);
             var session = new ExecutorSession
             {
                 ProxyUrl = proxy?.Url ?? "",
@@ -955,9 +965,10 @@ public sealed partial class RunOrchestrator(
 
             await ctx.Watch.BeforeAttemptAsync(ct);
             ctx.Observer.AttemptStarted(unit, state.Attempts);
-            var run = await ctx.Executor.RunAsync(brief, workspace.Path, request.WorkerModel,
+            var (classicWorkerModel, classicWorkerEffort) = EffectiveWorker(request);
+            var run = await ctx.Executor.RunAsync(brief, workspace.Path, classicWorkerModel, classicWorkerEffort,
                 TimeSpan.FromSeconds(policy.Escalation.WorkerTimeoutSeconds), linked.Token);
-            RecordReportedUsage(request.RunId, unit.Id, run, ctx.Budget, request.Prices);
+            RecordReportedUsage(request.RunId, unit.Id, run, ctx.Budget, request.Prices, classicWorkerEffort);
 
             // Before git looks at the worktree (staging a junction is how a link would get into the diff): links,
             // the .git pointer and, for executors that report their commands, files hidden in ignored paths.
@@ -1031,7 +1042,7 @@ public sealed partial class RunOrchestrator(
                 UnitId = unit.Id,
                 Number = state.Attempts,
                 Executor = ctx.Executor.Name,
-                Model = request.WorkerModel,
+                Model = classicWorkerModel,
                 ExitCode = run.ExitCode,
                 Duration = run.Duration,
                 DiffLines = diff.TotalLines,
@@ -1382,7 +1393,7 @@ public sealed partial class RunOrchestrator(
         .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     /// <summary>Records usage the executor reported itself (not metered by the proxy); always marked estimated.</summary>
-    private void RecordReportedUsage(string runId, string unitId, RunResult run, BudgetGuard budget, PriceTable prices)
+    private void RecordReportedUsage(string runId, string unitId, RunResult run, BudgetGuard budget, PriceTable prices, string? effort = null)
     {
         foreach (var usage in run.Usage)
         {
@@ -1397,6 +1408,7 @@ public sealed partial class RunOrchestrator(
                 UnitId = unitId,
                 Role = LlmRole.Worker,
                 Model = usage.Model,
+                Effort = effort,
                 InputTokens = usage.InputTokens,
                 OutputTokens = usage.OutputTokens,
                 CachedTokens = usage.CachedTokens,
@@ -1467,7 +1479,76 @@ public sealed partial class RunOrchestrator(
             }
         }
 
-        return await architect!.CompleteAsync(call, ct);
+        var (resolvedModel, effort) = EffectiveArchitect(request);
+        var effectiveCall = call with
+        {
+            Model = string.IsNullOrWhiteSpace(call.Model) || request.Policy.ArchitectProvider.Kind == ArchitectProviderConfig.AgyCliKind
+                ? resolvedModel
+                : call.Model,
+            Effort = call.Effort ?? effort,
+        };
+        return await architect!.CompleteAsync(effectiveCall, ct);
+    }
+
+    internal static (string Model, string? Effort) EffectiveArchitect(RunRequest request)
+    {
+        var rawModel = request.ArchitectModel ?? request.Policy.Models.Architect;
+        var rawEffort = request.ArchitectEffort ?? request.Policy.Models.ArchitectEffort;
+        if (ThinkingEfforts.TryResolveArchitectProvider(
+            request.Policy.ArchitectProvider,
+            rawModel ?? "",
+            rawEffort,
+            allowRewriteAgySuffix: request.ArchitectEffort is not null,
+            out var model,
+            out var effort,
+            out var error))
+        {
+            return (string.IsNullOrWhiteSpace(rawModel) ? "" : model, effort);
+        }
+
+        throw new InvalidOperationException(error);
+    }
+
+    internal static (string Model, string? Effort) EffectiveStrongWorker(RunRequest request)
+    {
+        var rawModel = request.ArchitectModel ?? request.Policy.Models.Architect;
+        var rawEffort = request.ArchitectEffort ?? request.Policy.Models.ArchitectEffort;
+        var execName = request.StrongExecutorName ?? request.ExecutorName;
+        var execDef = request.StrongExecutor ?? request.Executor;
+        if (ThinkingEfforts.TryResolveExecutor(
+            execName,
+            execDef,
+            rawModel ?? "",
+            rawEffort,
+            allowRewriteAgySuffix: request.ArchitectEffort is not null,
+            out var model,
+            out var effort,
+            out var error))
+        {
+            return (string.IsNullOrWhiteSpace(rawModel) ? "" : model, effort);
+        }
+
+        throw new InvalidOperationException(error);
+    }
+
+    internal static (string Model, string? Effort) EffectiveWorker(RunRequest request)
+    {
+        var rawModel = request.WorkerModel ?? request.Policy.Models.Worker;
+        var rawEffort = request.WorkerEffort ?? request.Policy.Models.WorkerEffort;
+        if (ThinkingEfforts.TryResolveExecutor(
+            request.ExecutorName,
+            request.Executor,
+            rawModel ?? "",
+            rawEffort,
+            allowRewriteAgySuffix: request.WorkerEffort is not null,
+            out var model,
+            out var effort,
+            out var error))
+        {
+            return (string.IsNullOrWhiteSpace(rawModel) ? "" : model, effort);
+        }
+
+        throw new InvalidOperationException(error);
     }
 
     private void RecordShareEvent(RunRequest request, string kind, object payload) =>
@@ -1481,6 +1562,7 @@ public sealed partial class RunOrchestrator(
     {
         // Tokens without a reported cost (CLI providers on a subscription) are priced from the run's price table, never
         // counted as free; without a price the call is recorded as Unknown.
+        var (_, effort) = EffectiveArchitect(request);
         var (usd, source) = UsagePricing.ForArchitect(response, request.Prices);
         ledger.RecordLlmCall(new LlmCallRecord
         {
@@ -1488,6 +1570,7 @@ public sealed partial class RunOrchestrator(
             UnitId = unitId,
             Role = LlmRole.Architect,
             Model = response.Model,
+            Effort = effort,
             InputTokens = response.InputTokens,
             OutputTokens = response.OutputTokens,
             CachedTokens = response.CachedTokens,
@@ -1743,7 +1826,7 @@ public sealed partial class RunOrchestrator(
         }
     }
 
-    private async Task<MeteringProxy?> StartProxyAsync(RunRequest request, BudgetGuard budget, IRunObserver observer)
+    private async Task<MeteringProxy?> StartProxyAsync(RunRequest request, BudgetGuard budget, IRunObserver observer, string? workerEffort = null)
     {
         var caps = request.Executor.Capabilities;
         if (executorFactory is not null || !caps.ProxyRoutable)
@@ -1775,6 +1858,8 @@ public sealed partial class RunOrchestrator(
                     UnitId = _currentUnit,
                     Role = LlmRole.Worker,
                     Model = usage.Model,
+                    // TODO(P7.5): Active-executor role is not tracked for proxy callbacks; label strong-executor calls (bug_fix / escalation) with architect effort if the proxy ever meters them.
+                    Effort = workerEffort,
                     InputTokens = usage.InputTokens,
                     OutputTokens = usage.OutputTokens,
                     CachedTokens = usage.CachedTokens,

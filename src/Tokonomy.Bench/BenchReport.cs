@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Tokonomy.Core.Config;
 using Tokonomy.Core.Model;
 
 namespace Tokonomy.Bench;
@@ -70,8 +71,8 @@ public static class BenchReport
                     AverageDuration = TimeSpan.FromTicks((long)trials.Average(t => t.Duration.Ticks)),
                     Supervision = Sum(trials.Select(t => t.Stats)),
                     Models = trials.SelectMany(t => t.Models)
-                        .GroupBy(m => m.Model, StringComparer.Ordinal)
-                        .Select(m => new ModelUsage(m.Key, m.Sum(x => x.Calls), m.Sum(x => x.InputTokens), m.Sum(x => x.OutputTokens), m.Sum(x => x.CachedTokens), m.Sum(x => x.Usd)))
+                        .GroupBy(m => (m.Model, Effort: string.IsNullOrWhiteSpace(m.Effort) ? null : m.Effort.Trim().ToLowerInvariant()))
+                        .Select(m => new ModelUsage(m.Key.Model, m.Sum(x => x.Calls), m.Sum(x => x.InputTokens), m.Sum(x => x.OutputTokens), m.Sum(x => x.CachedTokens), m.Sum(x => x.Usd), m.Key.Effort))
                         .OrderByDescending(m => m.InputTokens + m.OutputTokens)
                         .ToList(),
                 };
@@ -222,7 +223,7 @@ public static class BenchReport
             foreach (var m in s.Models)
             {
                 sb.AppendLine(string.Create(CultureInfo.InvariantCulture,
-                    $"| {s.Strategy} | {m.Model} | {m.Calls} | {Compact(m.InputTokens)} | {Compact(m.CachedTokens)} | {Compact(m.OutputTokens)} | ${m.Usd:0.0000} |"));
+                    $"| {s.Strategy} | {ThinkingEfforts.FormatModel(m.Model, m.Effort)} | {m.Calls} | {Compact(m.InputTokens)} | {Compact(m.CachedTokens)} | {Compact(m.OutputTokens)} | ${m.Usd:0.0000} |"));
             }
         }
 

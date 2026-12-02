@@ -67,4 +67,6 @@ public sealed record RunEstimate(
     ExecutionMode RecommendedMode,
     string RecommendationReason,
     string AlgorithmVersion,
-    decimal? BudgetCapUsd);
+    decimal? BudgetCapUsd,
+    string ArchitectDisplay = "",
+    string WorkerDisplay = "");

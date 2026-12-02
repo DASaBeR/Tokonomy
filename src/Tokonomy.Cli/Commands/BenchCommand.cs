@@ -46,6 +46,14 @@ public sealed class BenchSettings : CommonSettings
     [Description("Override models.architect, the strong model, for this run (needs a price in prices.yaml).")]
     public string? Strong { get; init; }
 
+    [CommandOption("--strong-effort <LEVEL>")]
+    [Description("Override models.architect_effort for this run: low, medium, high, xhigh, or max.")]
+    public string? StrongEffort { get; init; }
+
+    [CommandOption("--worker-effort <LEVEL>")]
+    [Description("Override models.worker_effort for this run: low, medium, high, xhigh, or max.")]
+    public string? WorkerEffort { get; init; }
+
     [CommandOption("--max-usd <USD>")]
     [Description("Stop starting trials once this much has been spent in total. Each trial is also capped at what remains.")]
     public decimal? MaxUsd { get; init; }
@@ -143,6 +151,20 @@ public sealed partial class BenchCommand(IAnsiConsole console, IProcessRunner ru
         if (!string.IsNullOrWhiteSpace(settings.Strong))
         {
             models.Architect = settings.Strong;
+        }
+
+        if (!EffortOverrides.ApplyAndValidate(
+            config,
+            settings.StrongEffort,
+            settings.WorkerEffort,
+            strongModelOverriddenOnCli: !string.IsNullOrWhiteSpace(settings.Strong),
+            workerModelOverriddenOnCli: !string.IsNullOrWhiteSpace(settings.Worker),
+            willRunStrongExecutor: arms.Any(a => a.WorkerIsStrong),
+            willRunCheapWorker: arms.Any(a => !a.WorkerIsStrong),
+            out var effortErr))
+        {
+            Output.Error(console, effortErr!);
+            return ExitCodes.Usage;
         }
 
         if (string.IsNullOrWhiteSpace(models.Architect) || (arms.Any(a => !a.WorkerIsStrong) && string.IsNullOrWhiteSpace(models.Worker)))

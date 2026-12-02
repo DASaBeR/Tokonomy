@@ -113,11 +113,11 @@ public sealed partial class RunOrchestrator
     }
 
     internal void RecordWorkerUsageForMode(
-        string runId, string unitId, RunResult run, BudgetGuard budget, PriceTable prices, string? explicitPurpose, bool isStrongExecutor)
+        string runId, string unitId, RunResult run, BudgetGuard budget, PriceTable prices, string? explicitPurpose, bool isStrongExecutor, string? effort = null)
     {
         if (!isStrongExecutor && explicitPurpose is null)
         {
-            RecordReportedUsage(runId, unitId, run, budget, prices);
+            RecordReportedUsage(runId, unitId, run, budget, prices, effort);
             return;
         }
 
@@ -147,6 +147,7 @@ public sealed partial class RunOrchestrator
                 UnitId = unitId,
                 Role = isStrongExecutor ? LlmRole.Architect : LlmRole.Worker,
                 Model = use.Model,
+                Effort = effort,
                 InputTokens = use.InputTokens,
                 OutputTokens = use.OutputTokens,
                 CachedTokens = use.CachedTokens,
@@ -238,9 +239,10 @@ public sealed partial class RunOrchestrator
             Revision = ctx.Plan.Revision,
         });
         await ctx.Watch.BeforeAttemptAsync(ct);
-        var strongRun = await ctx.StrongExecutor.RunAsync(brief, ctx.Workspace.Path, model,
+        var (strongModel, strongEffort) = EffectiveStrongWorker(request);
+        var strongRun = await ctx.StrongExecutor.RunAsync(brief, ctx.Workspace.Path, strongModel, strongEffort,
             TimeSpan.FromSeconds(request.Policy.Escalation.WorkerTimeoutSeconds), ct);
-        RecordWorkerUsageForMode(request.RunId, unit.Id, strongRun, ctx.Budget, request.Prices, CallPurposes.Escalation, isStrongExecutor: true);
+        RecordWorkerUsageForMode(request.RunId, unit.Id, strongRun, ctx.Budget, request.Prices, CallPurposes.Escalation, isStrongExecutor: true, strongEffort);
         if (strongRun.Fault is { } fault)
         {
             return new TakeoverResult(false, fault.ToString());
@@ -280,16 +282,16 @@ public sealed partial class RunOrchestrator
     {
         var request = ctx.Request;
         var policy = request.Policy;
-        var model = ArchitectModelForMode(request);
+        var (model, archEffort) = EffectiveArchitect(request);
         ReviewCommentReport report;
 
         if (architect is null)
         {
-            report = new ReviewCommentReport(unit.Id, [], model, Unavailable: true, UnavailableReason: "no architect provider configured");
+            report = new ReviewCommentReport(unit.Id, [], model, Unavailable: true, UnavailableReason: "no architect provider configured", Effort: archEffort);
         }
         else if (ctx.Budget.Exhausted)
         {
-            report = new ReviewCommentReport(unit.Id, [], model, Unavailable: true, UnavailableReason: "budget exhausted");
+            report = new ReviewCommentReport(unit.Id, [], model, Unavailable: true, UnavailableReason: "budget exhausted", Effort: archEffort);
         }
         else
         {
@@ -343,7 +345,7 @@ public sealed partial class RunOrchestrator
             ctx.ReviewComments.Add(new RecordedReviewComment(unit.Id, comment));
         }
 
-        var reportPath = ctx.Reports.WriteUnitReview(report, _clock.UtcNow);
+        var reportPath = ctx.Reports.WriteUnitReview(report with { Effort = archEffort }, _clock.UtcNow);
         UpdateUnitReportPath(ctx, unit.Id, reviewReport: reportPath);
 
         ledger.RecordEvent(request.RunId, _clock.UtcNow, "review_coverage", JsonSerializer.Serialize(new
@@ -559,7 +561,7 @@ public sealed partial class RunOrchestrator
     {
         var request = ctx.Request;
         var policy = request.Policy;
-        var model = ArchitectModelForMode(request);
+        var (model, archEffort) = EffectiveArchitect(request);
         var extraPolicy = (request.ExtraTests ?? (ExtraTestsPolicies.TryParse(policy.ExtraTests, out var parsed)
             ? parsed
             : ExtraTestsPolicy.RiskyUnits)).ToWire();
@@ -617,7 +619,7 @@ public sealed partial class RunOrchestrator
             (gateResults, _) = await RunGatesAsync(request, $"{unit.Id}-extra-tests", ctx.Workspace.Path, afterDiff, ctx.Gates, ctx.Baseline, ctx.Locks, ct);
         }
 
-        var report = new ExtraTestsReport(unit.Id, extraPolicy, Ran: true, accepted, dropped, gateResults, response.Model);
+        var report = new ExtraTestsReport(unit.Id, extraPolicy, Ran: true, accepted, dropped, gateResults, response.Model, archEffort);
         string? reportPath = null;
         if (accepted.Count > 0 || dropped.Count > 0)
         {
@@ -650,7 +652,11 @@ public sealed partial class RunOrchestrator
         CancellationToken ct)
     {
         var request = ctx.Request;
-        var modelLabel = useStrongModel ? ArchitectModelForMode(request) : (request.WorkerModel ?? request.Policy.Models.Worker);
+        var (archModel, archEffort) = EffectiveArchitect(request);
+        var (workModel, workEffort) = EffectiveWorker(request);
+        var modelLabel = useStrongModel
+            ? ThinkingEfforts.FormatModel(archModel, archEffort)
+            : ThinkingEfforts.FormatModel(workModel, workEffort);
         var fallback = new FailureReportContent
         {
             WrittenBy = $"model ({modelLabel}) — narrative unavailable; using Tokonomy recorded facts",
@@ -992,12 +998,18 @@ public sealed partial class RunOrchestrator
             d.Answer?.Source.Display(request.Policy.Reports.IncludeGitIdentity, identity) ?? "pending",
             d.Answer?.Answered ?? d.Decision.Created)).ToList();
 
+        var (archModel, archEffort) = EffectiveArchitect(request);
+        var (workModel, workEffort) = ctx.Mode?.WorkerIsStrong == true ? (archModel, archEffort) : EffectiveWorker(request);
         var doc = new RunSummaryDocument
         {
             RunId = request.RunId,
             Task = request.Contract.Task,
             Mode = ctx.Mode?.Id,
             Strategy = ctx.Mode?.Id ?? ledger.GetRun(request.RunId)?.Strategy ?? (request.RawPrompt ? "direct" : "cheap-alone"),
+            ArchitectModel = summary?.Run.ArchitectModel ?? archModel,
+            ArchitectEffort = summary?.Run.ArchitectEffort ?? archEffort,
+            WorkerModel = summary?.Run.WorkerModel ?? workModel,
+            WorkerEffort = summary?.Run.WorkerEffort ?? workEffort,
             Status = RunReports.MapMachineStatus(status),
             ExitCode = status switch
             {

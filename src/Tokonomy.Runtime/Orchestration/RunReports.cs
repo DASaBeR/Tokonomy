@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Tokonomy.Core.Config;
 using Tokonomy.Core.Decisions;
 using Tokonomy.Core.Model;
 using Tokonomy.Core.Planning;
@@ -76,6 +77,10 @@ public sealed record RunSummaryDocument
     public required string Task { get; init; }
     public string? Mode { get; init; }
     public required string Strategy { get; init; }
+    public string? ArchitectModel { get; init; }
+    public string? ArchitectEffort { get; init; }
+    public string? WorkerModel { get; init; }
+    public string? WorkerEffort { get; init; }
     public required string Status { get; init; }
     public required int ExitCode { get; init; }
     public required string Branch { get; init; }
@@ -120,6 +125,7 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
             run_id = RunId,
             unit_id = report.Unit,
             model = report.Model,
+            effort = report.Effort,
             unavailable = report.Unavailable,
             unavailable_reason = report.UnavailableReason,
             generated_at = generatedAt,
@@ -132,7 +138,7 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
         md.AppendLine($"# Review — {report.Unit}");
         md.AppendLine();
         md.AppendLine($"- **Run:** [{RunId}](../run-summary.md)");
-        md.AppendLine($"- **Model:** {report.Model}");
+        md.AppendLine($"- **Model:** {ThinkingEfforts.FormatModel(report.Model, report.Effort)}");
         if (report.Unavailable)
         {
             md.AppendLine($"- **Status:** Unavailable ({report.UnavailableReason})");
@@ -190,6 +196,7 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
             policy = report.Mode,
             ran = report.Ran,
             model = report.Model,
+            effort = report.Effort,
             generated_at = generatedAt,
             accepted = report.Accepted.Select(a => new { a.Name, a.Requirement, a.Behavior, a.Path }),
             dropped = report.Dropped,
@@ -202,7 +209,7 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
         md.AppendLine();
         md.AppendLine($"- **Run:** [{RunId}](../run-summary.md)");
         md.AppendLine($"- **Policy:** `{report.Mode}`");
-        md.AppendLine($"- **Model:** {report.Model}");
+        md.AppendLine($"- **Model:** {ThinkingEfforts.FormatModel(report.Model, report.Effort)}");
         md.AppendLine();
         md.AppendLine($"## Accepted tests ({report.Accepted.Count})");
         if (report.Accepted.Count == 0)
@@ -394,6 +401,10 @@ public sealed class RunReports(string reportsRoot, string runId, IReadOnlyList<s
         sb.AppendLine();
         sb.AppendLine($"- **Task:** {doc.Task}");
         sb.AppendLine($"- **Mode:** {FormatModeOrStrategy(doc.Mode, doc.Strategy)}");
+        if (!string.IsNullOrWhiteSpace(doc.ArchitectModel) || !string.IsNullOrWhiteSpace(doc.WorkerModel))
+        {
+            sb.AppendLine($"- **Models:** architect `{ThinkingEfforts.FormatModel(doc.ArchitectModel, doc.ArchitectEffort)}`, worker `{ThinkingEfforts.FormatModel(doc.WorkerModel, doc.WorkerEffort)}`");
+        }
         sb.AppendLine($"- **Status:** `{doc.Status}` (exit code {doc.ExitCode})");
         sb.AppendLine($"- **Branch:** `{doc.Branch}` (base `{doc.BaseSha}`, head `{doc.HeadSha}`)");
         sb.AppendLine($"- **Dirty workspace choice:** `{doc.DirtyWorkspaceChoice}`");

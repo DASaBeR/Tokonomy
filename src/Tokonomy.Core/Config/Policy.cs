@@ -150,6 +150,12 @@ public sealed class ModelsConfig
 {
     public string Architect { get; set; } = "";
     public string Worker { get; set; } = "";
+
+    /// <summary>Optional thinking effort for every strong-model call: <c>low</c>, <c>medium</c>, <c>high</c>, <c>xhigh</c>, <c>max</c>, or null (provider default).</summary>
+    public string? ArchitectEffort { get; set; }
+
+    /// <summary>Optional thinking effort for every cheap-worker call: <c>low</c>, <c>medium</c>, <c>high</c>, <c>xhigh</c>, <c>max</c>, or null (provider default).</summary>
+    public string? WorkerEffort { get; set; }
 }
 
 public sealed class ExecutorSelection

@@ -162,7 +162,9 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
 
         // Prices.
         var prices = PriceTable.Load(Path.Combine(config.ConfigDirectory, TokonomyConfig.PricesFile));
-        foreach (var (role, model) in new[] { ("architect", policy.Models.Architect), ("worker", policy.Models.Worker) })
+        var (archModel, _) = EffortOverrides.EffectiveArchitect(policy);
+        var (workerModel, _) = EffortOverrides.EffectiveWorker(config);
+        foreach (var (role, model) in new[] { ("architect", archModel), ("worker", workerModel) })
         {
             if (!string.IsNullOrEmpty(model))
             {
@@ -204,7 +206,9 @@ public sealed partial class DoctorCommand(IAnsiConsole console, IProcessRunner r
     private async Task<List<Check>> AgyChecks(ExecutorDefinition exec, Policy policy, string repo, CancellationToken ct)
     {
         var checks = new List<Check>();
-        var model = policy.Models.Worker;
+        var model = ThinkingEfforts.TryResolveExecutor("antigravity", exec, policy.Models.Worker, policy.Models.WorkerEffort, false, out var resolved, out _, out _)
+            ? resolved
+            : policy.Models.Worker;
         if (!string.IsNullOrWhiteSpace(model) && ExecutableResolver.TryResolve(exec.Cmd[0], repo) is not null)
         {
             try

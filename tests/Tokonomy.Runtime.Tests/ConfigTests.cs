@@ -360,4 +360,121 @@ public class GateExecutionValidationTests
         Assert.Equal("supervise", loaded.Policy.DefaultMode);
         Assert.Equal("every_unit", loaded.Policy.ExtraTests);
     }
+
+    [Theory]
+    [InlineData("architect_effort: ultra", "models.architect_effort")]
+    [InlineData("worker_effort: ultra", "models.worker_effort")]
+    public void Invalid_effort_values_are_rejected(string line, string expected)
+    {
+        using var tmp = new TempDir();
+        var dir = Scaffolder.Init(tmp.Path, force: false).ConfigDirectory;
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), $"models:\n  architect: a\n  worker: w\n  {line}\n");
+
+        var loaded = ConfigLoader.Load(dir);
+
+        Assert.Contains(loaded.Issues, i => i.Severity == Severity.Error && i.Message.Contains(expected, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Unsupported_effort_per_connection_and_double_source_on_agy_are_config_errors()
+    {
+        using var tmp = new TempDir();
+        var dir = Scaffolder.Init(tmp.Path, force: false).ConfigDirectory;
+
+        // 1. opencode cannot honour worker_effort
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), """
+            models:
+              architect: claude-opus-5-5
+              worker: deepseek/deepseek-chat
+              worker_effort: medium
+            executors:
+              default: opencode
+            """);
+        var openCode = ConfigLoader.Load(dir);
+        Assert.Contains(openCode.Issues, i =>
+            i.Severity == Severity.Error &&
+            i.Message.Contains("opencode", StringComparison.Ordinal) &&
+            i.Message.Contains("does not support thinking effort", StringComparison.Ordinal) &&
+            !i.Message.Contains("effort_args", StringComparison.Ordinal));
+
+        // 1b. pre-P7.5 executor without effort_args prints an actionable hint
+        var legacyExecPath = Path.Combine(dir, "executors.yaml");
+        var originalExecYaml = File.ReadAllText(legacyExecPath);
+        File.WriteAllText(legacyExecPath, """
+            executors:
+              legacy-claude:
+                cmd: ["claude", "-p", "{prompt}", "--output-format", "stream-json"]
+                model_args: ["--model", "{model}"]
+            """);
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), """
+            models:
+              architect: claude-opus-5-5
+              worker: claude-sonnet-5-5
+              worker_effort: medium
+            executors:
+              default: legacy-claude
+            """);
+        var legacy = ConfigLoader.Load(dir);
+        Assert.Contains(legacy.Issues, i =>
+            i.Severity == Severity.Error &&
+            i.Message.Contains("effort_args", StringComparison.Ordinal) &&
+            i.Message.Contains("tokonomy init --force", StringComparison.Ordinal));
+        File.WriteAllText(legacyExecPath, originalExecYaml);
+
+        // 2. api architect_provider rejects max
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), """
+            models:
+              architect: openai/gpt-5
+              architect_effort: max
+              worker: gemini-4-hydrogen-medium
+            architect_provider: { kind: api }
+            executors:
+              default: antigravity
+            """);
+        var apiMax = ConfigLoader.Load(dir);
+        Assert.Contains(apiMax.Issues, i => i.Severity == Severity.Error && i.Message.Contains("max", StringComparison.Ordinal));
+
+        // 3. codex-cli rejects max
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), """
+            models:
+              architect: gpt-5.4
+              architect_effort: max
+              worker: gemini-4-hydrogen-medium
+            architect_provider: { kind: codex-cli }
+            executors:
+              default: antigravity
+            """);
+        var codexMax = ConfigLoader.Load(dir);
+        Assert.Contains(codexMax.Issues, i => i.Severity == Severity.Error && i.Message.Contains("max", StringComparison.Ordinal));
+
+        // 4. agy suffixed model + worker_effort in policy.yaml rejected (one source of truth)
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), """
+            models:
+              architect: claude-opus-5-5
+              architect_effort: medium
+              worker: gemini-4-hydrogen-high
+              worker_effort: medium
+            architect_provider: { kind: claude-cli }
+            executors:
+              default: antigravity
+            """);
+        var agyDouble = ConfigLoader.Load(dir);
+        Assert.Contains(agyDouble.Issues, i => i.Severity == Severity.Error && i.Message.Contains("one source of truth", StringComparison.Ordinal));
+
+        // 5. valid claude-cli (medium/max) + antigravity (suffixed, worker_effort unset)
+        File.WriteAllText(Path.Combine(dir, "policy.yaml"), """
+            models:
+              architect: claude-opus-5-5
+              architect_effort: medium
+              worker: gemini-4-hydrogen-medium
+            architect_provider: { kind: claude-cli }
+            executors:
+              default: antigravity
+              strong: claude-code-sub
+            """);
+        var valid = ConfigLoader.Load(dir);
+        Assert.False(valid.HasErrors, string.Join("\n", valid.Issues));
+        Assert.Equal("medium", valid.Policy.Models.ArchitectEffort);
+        Assert.Null(valid.Policy.Models.WorkerEffort);
+    }
 }

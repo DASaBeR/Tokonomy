@@ -53,13 +53,15 @@ public sealed class AgyCliProvider(IProcessRunner runner, string command = "agy"
             var settingsPath = Path.Combine(workDir, ".agy-settings.json");
             await File.WriteAllTextAsync(settingsPath, settings.Json, new UTF8Encoding(false), ct);
 
+            var effectiveModel = ThinkingEfforts.ResolveAgyForCall(request.Model, request.Effort) ?? "";
+
             var args = new List<string>
             {
                 resolved, "-p", Instruction, "--output-format", "stream-json", "--settings", settingsPath, "--sandbox",
             };
-            if (!string.IsNullOrWhiteSpace(request.Model))
+            if (!string.IsNullOrWhiteSpace(effectiveModel))
             {
-                args.AddRange(["--model", request.Model]);
+                args.AddRange(["--model", effectiveModel]);
             }
 
             var outcome = await StreamedProcessCall.RunAsync(runner, new ProcessSpec
@@ -77,7 +79,7 @@ public sealed class AgyCliProvider(IProcessRunner runner, string command = "agy"
                 throw new InvalidOperationException($"Antigravity did not answer within {_timeout.TotalMinutes:0} minutes.");
             }
 
-            return Parse(outcome.ExitCode, outcome.Stdout, outcome.Stderr, request.Model);
+            return Parse(outcome.ExitCode, outcome.Stdout, outcome.Stderr, effectiveModel);
         }
         finally
         {

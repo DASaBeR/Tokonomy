@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Spectre.Console;
 using Spectre.Console.Cli;
+using Tokonomy.Core.Config;
 using Tokonomy.Runtime.Config;
 
 namespace Tokonomy.Cli.Infrastructure;
@@ -146,5 +147,173 @@ internal static class ConfigLocator
 
         var config = LoadOrReport(console, settings, out var exit);
         return (config, exit);
+    }
+}
+
+internal static class EffortOverrides
+{
+    /// <summary>
+    /// Validates and applies CLI <c>--strong-effort</c> / <c>--worker-effort</c> overrides on top of
+    /// <paramref name="config"/>.<see cref="TokonomyConfig.Policy"/>. Precedence: CLI &gt; config &gt; provider default.
+    /// </summary>
+    public static bool ApplyAndValidate(
+        TokonomyConfig config,
+        string? strongEffortFlag,
+        string? workerEffortFlag,
+        bool strongModelOverriddenOnCli,
+        bool workerModelOverriddenOnCli,
+        bool willRunStrongExecutor,
+        bool willRunCheapWorker,
+        out string? error)
+    {
+        error = null;
+        var policy = config.Policy;
+
+        if (!ThinkingEfforts.TryParse(strongEffortFlag, out var cliStrongEffort))
+        {
+            error = $"--strong-effort must be low, medium, high, xhigh, or max (got '{strongEffortFlag}').";
+            return false;
+        }
+
+        if (!ThinkingEfforts.TryParse(workerEffortFlag, out var cliWorkerEffort))
+        {
+            error = $"--worker-effort must be low, medium, high, xhigh, or max (got '{workerEffortFlag}').";
+            return false;
+        }
+
+        // Strong role.
+        var rawStrong = cliStrongEffort ?? policy.Models.ArchitectEffort;
+        var allowRewriteStrongAgy = cliStrongEffort is not null && !strongModelOverriddenOnCli;
+        if (!ThinkingEfforts.TryResolveArchitectProvider(
+            policy.ArchitectProvider,
+            policy.Models.Architect,
+            rawStrong,
+            allowRewriteStrongAgy,
+            out var resolvedArchModel,
+            out var effectiveArchEffort,
+            out var archErr))
+        {
+            error = $"--strong-effort / models.architect_effort: {archErr}";
+            return false;
+        }
+
+        if (willRunStrongExecutor)
+        {
+            var strongExecName = policy.Executors.For(strongModelDoesTheWork: true);
+            if (config.Executors.Executors.TryGetValue(strongExecName, out var strongExecDef))
+            {
+                if (!ThinkingEfforts.TryResolveExecutor(
+                    strongExecName,
+                    strongExecDef,
+                    policy.Models.Architect,
+                    rawStrong,
+                    allowRewriteStrongAgy,
+                    out var resolvedStrongExecModel,
+                    out var effectiveStrongExecEffort,
+                    out var strongExecErr))
+                {
+                    error = $"--strong-effort / models.architect_effort: {strongExecErr}";
+                    return false;
+                }
+
+                if (ThinkingEfforts.IsAgyExecutor(strongExecDef))
+                {
+                    resolvedArchModel = resolvedStrongExecModel;
+                    effectiveArchEffort = effectiveStrongExecEffort;
+                }
+            }
+        }
+
+        if (policy.ArchitectProvider.Kind == ArchitectProviderConfig.AgyCliKind ||
+            (willRunStrongExecutor && config.Executors.Executors.TryGetValue(policy.Executors.For(true), out var se) && ThinkingEfforts.IsAgyExecutor(se)))
+        {
+            policy.Models.Architect = resolvedArchModel;
+            policy.Models.ArchitectEffort = null;
+        }
+        else
+        {
+            policy.Models.ArchitectEffort = effectiveArchEffort;
+        }
+
+        // Cheap worker role. Validate whenever cheap worker will run OR when --worker-effort was passed explicitly.
+        if (willRunCheapWorker || cliWorkerEffort is not null)
+        {
+            var rawWorker = cliWorkerEffort ?? policy.Models.WorkerEffort;
+            var allowRewriteWorkerAgy = cliWorkerEffort is not null && !workerModelOverriddenOnCli;
+            var cheapExecName = policy.Executors.Default;
+            if (config.Executors.Executors.TryGetValue(cheapExecName, out var cheapExecDef))
+            {
+                if (!ThinkingEfforts.TryResolveExecutor(
+                    cheapExecName,
+                    cheapExecDef,
+                    policy.Models.Worker,
+                    rawWorker,
+                    allowRewriteWorkerAgy,
+                    out var resolvedWorkerModel,
+                    out var effectiveWorkerEffort,
+                    out var workerErr))
+                {
+                    error = $"--worker-effort / models.worker_effort: {workerErr}";
+                    return false;
+                }
+
+                if (ThinkingEfforts.IsAgyExecutor(cheapExecDef))
+                {
+                    policy.Models.Worker = resolvedWorkerModel;
+                    policy.Models.WorkerEffort = null;
+                }
+                else
+                {
+                    policy.Models.WorkerEffort = effectiveWorkerEffort;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static (string? ArchitectEffort, string? WorkerEffort) EffectiveEfforts(TokonomyConfig config)
+    {
+        var policy = config.Policy;
+        var (_, archEffort) = EffectiveArchitect(policy);
+        var (_, workerEffort) = EffectiveWorker(config);
+        return (archEffort, workerEffort);
+    }
+
+    public static (string Model, string? Effort) EffectiveArchitect(Policy policy)
+    {
+        if (ThinkingEfforts.TryResolveArchitectProvider(
+            policy.ArchitectProvider,
+            policy.Models.Architect,
+            policy.Models.ArchitectEffort,
+            allowRewriteAgySuffix: true,
+            out var model,
+            out var effort,
+            out _))
+        {
+            return (model, effort);
+        }
+
+        return (policy.Models.Architect, policy.Models.ArchitectEffort);
+    }
+
+    public static (string Model, string? Effort) EffectiveWorker(TokonomyConfig config)
+    {
+        var policy = config.Policy;
+        if (config.Executors.Executors.TryGetValue(policy.Executors.Default, out var execDef) &&
+            ThinkingEfforts.TryResolveExecutor(
+                policy.Executors.Default,
+                execDef,
+                policy.Models.Worker,
+                policy.Models.WorkerEffort,
+                allowRewriteAgySuffix: true,
+                out var model,
+                out var effort,
+                out _))
+        {
+            return (model, effort);
+        }
+
+        return (policy.Models.Worker, policy.Models.WorkerEffort);
     }
 }

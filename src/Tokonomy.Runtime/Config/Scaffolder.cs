@@ -49,7 +49,17 @@ public static class Scaffolder
         sb.AppendLine();
         sb.AppendLine("models:");
         sb.AppendLine($"  architect: {Quote(choices?.ArchitectModel ?? "")}   # strong model: plans, takes over hard units, reviews, writes the tests");
+        if (!string.IsNullOrWhiteSpace(choices?.ArchitectEffort))
+        {
+            sb.AppendLine($"  architect_effort: {choices.ArchitectEffort}");
+        }
+
         sb.AppendLine($"  worker: {Quote(choices?.WorkerModel ?? "")}      # cheap model that writes the code");
+        if (!string.IsNullOrWhiteSpace(choices?.WorkerEffort))
+        {
+            sb.AppendLine($"  worker_effort: {choices.WorkerEffort}");
+        }
+
         sb.AppendLine();
         if (choices is null)
         {
@@ -310,6 +320,7 @@ public static class Scaffolder
             # UNVERIFIED: confirm flags against current Claude Code docs before first use (M3).
             cmd: ["claude", "-p", "{prompt}", "--output-format", "json", "--permission-mode", "acceptEdits", "--setting-sources", "", "--strict-mcp-config"]
             model_args: ["--model", "{model}"]
+            effort_args: ["--effort", "{effort}"]
             brief_file: CLAUDE.md
             version_cmd: ["claude", "--version"]
             tested_version: null
@@ -332,6 +343,7 @@ public static class Scaffolder
             # Check your plan's terms before running automated batches. Smoke-tested against Claude Code 2.1.316.
             cmd: ["claude", "-p", "{prompt}", "--output-format", "json", "--permission-mode", "acceptEdits", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config"]
             model_args: ["--model", "{model}"]
+            effort_args: ["--effort", "{effort}"]
             brief_file: CLAUDE.md
             version_cmd: ["claude", "--version"]
             tested_version: "2.1.316"
@@ -354,6 +366,7 @@ public static class Scaffolder
             # (accepted by codex 0.123.0; a full model call with it has not been verified).
             cmd: ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write", "--json", "--color", "never", "--ignore-rules", "{prompt}"]
             model_args: ["--model", "{model}"]
+            effort_args: ["-c", "model_reasoning_effort={effort}"]
             brief_file: AGENTS.md
             version_cmd: ["codex", "--version"]
             tested_version: null

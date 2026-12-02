@@ -49,6 +49,14 @@ public sealed class BuildSettings : CommonSettings
     [CommandOption("--explain-estimate")]
     [Description("Show estimation assumptions and per-unit breakdown.")]
     public bool ExplainEstimate { get; init; }
+
+    [CommandOption("--strong-effort <LEVEL>")]
+    [Description("Override models.architect_effort for this run: low, medium, high, xhigh, or max.")]
+    public string? StrongEffort { get; init; }
+
+    [CommandOption("--worker-effort <LEVEL>")]
+    [Description("Override models.worker_effort for this run: low, medium, high, xhigh, or max.")]
+    public string? WorkerEffort { get; init; }
 }
 
 /// <summary>
@@ -76,6 +84,21 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
         if (config is null)
         {
             return exit;
+        }
+
+        var isSolo = string.Equals(settings.Mode, "solo", StringComparison.OrdinalIgnoreCase);
+        if (!EffortOverrides.ApplyAndValidate(
+            config,
+            settings.StrongEffort,
+            settings.WorkerEffort,
+            strongModelOverriddenOnCli: false,
+            workerModelOverriddenOnCli: false,
+            willRunStrongExecutor: isSolo || !string.IsNullOrWhiteSpace(config.Policy.Executors.Strong),
+            willRunCheapWorker: !isSolo,
+            out var effortErr))
+        {
+            Output.Error(console, effortErr!);
+            return ExitCodes.Usage;
         }
 
         var task = settings.Task;
@@ -163,6 +186,8 @@ public sealed class BuildCommand(IAnsiConsole console, IProcessRunner runner, Se
             AllowEscalation = settings.AllowEscalation,
             ExplainEstimate = settings.ExplainEstimate,
             Merge = settings.Merge,
+            StrongEffort = settings.StrongEffort,
+            WorkerEffort = settings.WorkerEffort,
         };
         var runCmd = new RunCommand(console, runner, services);
         var (runExit, outcome) = await runCmd.RunPlanAsync(config, runSettings, quietHeader: true, askEndOfRunBranch: !settings.Yes, cancellationToken);

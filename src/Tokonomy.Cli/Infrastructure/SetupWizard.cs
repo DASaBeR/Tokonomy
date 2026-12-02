@@ -1,6 +1,7 @@
 using Spectre.Console;
 using Tokonomy.Core.Net;
 using Tokonomy.Core.Abstractions;
+using Tokonomy.Core.Config;
 using Tokonomy.Runtime.Config;
 using Tokonomy.Runtime.Process;
 using Tokonomy.Runtime.Providers;
@@ -23,6 +24,8 @@ public sealed record SetupOptions
     public string? CustomKeyEnv { get; init; }
     public string? Architect { get; init; }
     public string? Worker { get; init; }
+    public string? StrongEffort { get; init; }
+    public string? WorkerEffort { get; init; }
     public bool? Acceptance { get; init; }
 
     /// <summary><c>windows-sandbox</c>, <c>container</c>, or <c>host-unsafe</c>.</summary>
@@ -86,7 +89,18 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
         report = _report;
 
         var architect = options.Architect ?? await PickModelAsync(strong, strongRole: true, report, interactive, ct);
+        if (!TryPickEffort(strong, architect, strongRole: true, options.StrongEffort, options.Architect is not null, interactive, out architect, out var architectEffort, out var archEffortError))
+        {
+            Output.Error(console, archEffortError!);
+            return null;
+        }
+
         var worker = options.Worker ?? await PickModelAsync(cheap, strongRole: false, report, interactive, ct);
+        if (!TryPickEffort(cheap, worker, strongRole: false, options.WorkerEffort, options.Worker is not null, interactive, out worker, out var workerEffort, out var workerEffortError))
+        {
+            Output.Error(console, workerEffortError!);
+            return null;
+        }
 
         var detected = Sources.DetectAcceptance(root);
         var wantAcceptance = options.Acceptance ?? (detected is not null && (interactive ? AskAcceptance(stacks.Count == 0) : stacks.Count == 0));
@@ -112,6 +126,8 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
             Cheap = cheap,
             ArchitectModel = architect,
             WorkerModel = worker,
+            ArchitectEffort = architectEffort,
+            WorkerEffort = workerEffort,
             Acceptance = wantAcceptance ? detected : null,
             Prices = PricesOf(strong, architect, cheap, worker),
             GateExecution = isolation,
@@ -286,8 +302,14 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
     {
         console.WriteLine();
         console.MarkupLine("[bold]Your last setup[/]");
-        console.MarkupLine($"  strong: {Markup.Escape(last.ArchitectModel.Length > 0 ? last.ArchitectModel : "(no model)")} [grey]via {Markup.Escape(strong.Title)}[/]");
-        console.MarkupLine($"  cheap:  {Markup.Escape(last.WorkerModel.Length > 0 ? last.WorkerModel : "(no model)")} [grey]via {Markup.Escape(cheap.Title)}[/]");
+        var archDisplay = last.ArchitectModel.Length > 0
+            ? ThinkingEfforts.FormatModel(last.ArchitectModel, strong.Kind == ConnectionKind.Antigravity ? ThinkingEfforts.SplitAgySuffix(last.ArchitectModel).SuffixEffort ?? last.ArchitectEffort : last.ArchitectEffort)
+            : "(no model)";
+        var workerDisplay = last.WorkerModel.Length > 0
+            ? ThinkingEfforts.FormatModel(last.WorkerModel, cheap.Kind == ConnectionKind.Antigravity ? ThinkingEfforts.SplitAgySuffix(last.WorkerModel).SuffixEffort ?? last.WorkerEffort : last.WorkerEffort)
+            : "(no model)";
+        console.MarkupLine($"  strong: {Markup.Escape(archDisplay)} [grey]via {Markup.Escape(strong.Title)}[/]");
+        console.MarkupLine($"  cheap:  {Markup.Escape(workerDisplay)} [grey]via {Markup.Escape(cheap.Title)}[/]");
         return console.Confirm("Use the same setup for this project?", true);
     }
 
@@ -691,6 +713,102 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
 
     // --- one model menu per connection ----------------------------------------------------------------------------
 
+    private bool TryPickEffort(
+        Connection connection,
+        string model,
+        bool strongRole,
+        string? explicitFlag,
+        bool modelFromFlag,
+        bool interactive,
+        out string resolvedModel,
+        out string? effort,
+        out string? error)
+    {
+        resolvedModel = model;
+        effort = null;
+        error = null;
+        var role = strongRole ? "strong" : "cheap";
+
+        if (!ThinkingEfforts.TryParse(explicitFlag, out var parsedFlag))
+        {
+            error = $"Unsupported thinking effort '{explicitFlag}'; use low, medium, high, xhigh, or max.";
+            return false;
+        }
+
+        if (connection.Kind == ConnectionKind.Antigravity)
+        {
+            var (_, suffixEffort) = ThinkingEfforts.SplitAgySuffix(model);
+            if (parsedFlag is not null)
+            {
+                if (!ThinkingEfforts.TryResolveAgy(model, parsedFlag, allowRewriteSuffix: !modelFromFlag, out resolvedModel, out _, out error))
+                {
+                    return false;
+                }
+
+                return true;
+            }
+
+            if (suffixEffort is not null || string.IsNullOrWhiteSpace(model))
+            {
+                return true;
+            }
+
+            var defaultAgy = strongRole ? ThinkingEfforts.Medium : ThinkingEfforts.Medium;
+            var chosen = interactive
+                ? Menu($"Which thinking effort for the [bold]{role}[/] role ([grey]{Markup.Escape(model)}[/])?",
+                    ThinkingEfforts.AgyLevels.Select(l => new Pick(l, l)).ToList(), defaultAgy)
+                : defaultAgy;
+            resolvedModel = $"{model}-{chosen}";
+            return true;
+        }
+
+        if (connection.IsApi && !strongRole)
+        {
+            if (parsedFlag is not null)
+            {
+                error = $"executor '{Sources.Executor(connection)}' does not support thinking effort.";
+                return false;
+            }
+
+            return true;
+        }
+
+        var supported = connection.Kind switch
+        {
+            ConnectionKind.ClaudeCode => ThinkingEfforts.ClaudeLevels,
+            ConnectionKind.Codex => ThinkingEfforts.CodexLevels,
+            _ => ThinkingEfforts.OpenAiLevels,
+        };
+
+        if (parsedFlag is not null)
+        {
+            if (!supported.Contains(parsedFlag, StringComparer.Ordinal))
+            {
+                error = $"{connection.Title} does not support thinking effort '{parsedFlag}' (supported: {string.Join(", ", supported)}).";
+                return false;
+            }
+
+            effort = parsedFlag;
+            return true;
+        }
+
+        var interactiveDefault = strongRole ? ThinkingEfforts.Medium : "";
+        if (!interactive)
+        {
+            // OpenAI-compatible APIs often reject reasoning_effort (and the provider does not retry without it), so non-interactive init leaves API architects unset.
+            effort = strongRole && !connection.IsApi ? ThinkingEfforts.Medium : null;
+            return true;
+        }
+
+        console.WriteLine();
+        var picks = supported.Select(l => new Pick(l, l)).ToList();
+        picks.Add(new Pick("__default__", "provider default [grey](unset)[/]"));
+        var defaultPick = interactiveDefault.Length > 0 ? interactiveDefault : "__default__";
+        var selected = Menu($"Which thinking effort for the [bold]{role}[/] role ([grey]{Markup.Escape(Name(model))}[/])?", picks, defaultPick);
+        effort = selected == "__default__" ? null : selected;
+        return true;
+    }
+
     private async Task<string> PickModelAsync(Connection connection, bool strongRole, MachineReport report, bool interactive, CancellationToken ct)
     {
         var role = strongRole ? "strong" : "cheap";
@@ -723,8 +841,12 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
                 }
 
                 var pick = strongRole
-                    ? offered.FirstOrDefault(m => m.Contains("pro", StringComparison.OrdinalIgnoreCase)) ?? offered[0]
-                    : offered.Contains(Sources.DefaultCheap(connection)) ? Sources.DefaultCheap(connection) : offered[0];
+                    ? offered.FirstOrDefault(m => m.Contains("pro", StringComparison.OrdinalIgnoreCase))
+                        ?? offered.FirstOrDefault(m => m.EndsWith("-medium", StringComparison.OrdinalIgnoreCase))
+                        ?? offered[0]
+                    : offered.Contains(Sources.DefaultCheap(connection))
+                        ? Sources.DefaultCheap(connection)
+                        : offered.FirstOrDefault(m => m.EndsWith("-medium", StringComparison.OrdinalIgnoreCase)) ?? offered[0];
                 if (!interactive)
                 {
                     return pick;
@@ -954,8 +1076,8 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
     private async Task CheckConnectionsAsync(SetupChoices choices, bool interactive, CancellationToken ct)
     {
         // What to ask a tiny question of: every model reached through a CLI login. (An API is checked as its key is entered.)
-        var probes = new List<(string Model, string Title, string Login, Func<IProvider> Make)>();
-        foreach (var (connection, model, strongRole) in new[] { (choices.Strong, choices.ArchitectModel, true), (choices.Cheap, choices.WorkerModel, false) })
+        var probes = new List<(string Model, string? Effort, string Title, string Login, Func<IProvider> Make)>();
+        foreach (var (connection, model, effort, strongRole) in new[] { (choices.Strong, choices.ArchitectModel, choices.ArchitectEffort, true), (choices.Cheap, choices.WorkerModel, choices.WorkerEffort, false) })
         {
             if (model.Length == 0)
             {
@@ -969,9 +1091,9 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
                 ConnectionKind.Antigravity when strongRole => ("Antigravity", "your Antigravity login", () => new AgyCliProvider(runner)),
                 _ => null,
             };
-            if (probe is { } p && !probes.Any(x => x.Title == p.Title && x.Model.Equals(model, StringComparison.OrdinalIgnoreCase)))
+            if (probe is { } p && !probes.Any(x => x.Title == p.Title && x.Model.Equals(model, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Effort, effort, StringComparison.OrdinalIgnoreCase)))
             {
-                probes.Add((model, p.Title, p.Login, p.Make));
+                probes.Add((model, effort, p.Title, p.Login, p.Make));
             }
         }
 
@@ -981,28 +1103,29 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
         }
 
         console.WriteLine();
-        var targets = probes.Select(p => $"{p.Model} ({p.Title})");
+        var targets = probes.Select(p => $"{ThinkingEfforts.FormatModel(p.Model, p.Effort)} ({p.Title})");
         if (!console.Confirm($"Test the connection for {string.Join(" and ", targets)} now? [grey](a few tokens each)[/]", true))
         {
             return;
         }
 
-        foreach (var (model, _, login, make) in probes)
+        foreach (var (model, effort, _, login, make) in probes)
         {
-            await ProbeAsync(model, make(), login, ct);
+            await ProbeAsync(model, effort, make(), login, ct);
         }
     }
 
-    private async Task ProbeAsync(string model, IProvider provider, string login, CancellationToken ct)
+    private async Task ProbeAsync(string model, string? effort, IProvider provider, string login, CancellationToken ct)
     {
+        var label = ThinkingEfforts.FormatModel(model, effort);
         try
         {
-            await Ui.SpinAsync(console, $"Asking {model} to say OK", () => provider.CompleteAsync(new ProviderRequest(model, "Reply with the single word OK.", "ping"), ct));
-            Ui.Done(console, $"{model} works on {login}.");
+            await Ui.SpinAsync(console, $"Asking {label} to say OK", () => provider.CompleteAsync(new ProviderRequest(model, "Reply with the single word OK.", "ping", Effort: effort), ct));
+            Ui.Done(console, $"{label} works on {login}.");
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or ExecutableNotFoundException)
         {
-            Ui.Problem(console, $"{model} did not answer: {Ui.Shorten(ex.Message, 160)}");
+            Ui.Problem(console, $"{label} did not answer: {Ui.Shorten(ex.Message, 160)}");
             Ui.Note(console, "It may not be part of your plan, or the login has expired. You can change it later with `tokonomy init --force`.");
         }
     }
@@ -1010,8 +1133,14 @@ internal sealed class SetupWizard(IAnsiConsole console, IProcessRunner runner, F
     private void Summary(SetupChoices choices, ScaffoldResult result)
     {
         var table = new Table().Border(TableBorder.Rounded).AddColumns("", "Model", "Connection");
-        table.AddRow("[bold]strong[/] [grey](plans, rescues, tests)[/]", Markup.Escape(Name(choices.ArchitectModel)), Markup.Escape(choices.Strong.Title));
-        table.AddRow("[bold]cheap[/] [grey](writes the code)[/]", Markup.Escape(Name(choices.WorkerModel)), Markup.Escape(choices.Cheap.Title));
+        var archDisplay = choices.ArchitectModel.Length > 0
+            ? ThinkingEfforts.FormatModel(choices.ArchitectModel, choices.Strong.Kind == ConnectionKind.Antigravity ? ThinkingEfforts.SplitAgySuffix(choices.ArchitectModel).SuffixEffort ?? choices.ArchitectEffort : choices.ArchitectEffort)
+            : "(none chosen)";
+        var workerDisplay = choices.WorkerModel.Length > 0
+            ? ThinkingEfforts.FormatModel(choices.WorkerModel, choices.Cheap.Kind == ConnectionKind.Antigravity ? ThinkingEfforts.SplitAgySuffix(choices.WorkerModel).SuffixEffort ?? choices.WorkerEffort : choices.WorkerEffort)
+            : "(none chosen)";
+        table.AddRow("[bold]strong[/] [grey](plans, rescues, tests)[/]", Markup.Escape(archDisplay), Markup.Escape(choices.Strong.Title));
+        table.AddRow("[bold]cheap[/] [grey](writes the code)[/]", Markup.Escape(workerDisplay), Markup.Escape(choices.Cheap.Title));
         console.WriteLine();
         console.Write(table);
         Ui.Done(console, "Setup saved in .tokonomy/ (nothing else to edit)." +

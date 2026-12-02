@@ -54,6 +54,14 @@ public sealed class InitSettings : CommonSettings
     [Description("Cheap model id, e.g. gemini-3.8-flash-medium (see `agy models`) or deepseek/deepseek-v4.1-flash.")]
     public string? Worker { get; init; }
 
+    [CommandOption("--strong-effort <LEVEL>")]
+    [Description("Strong model thinking effort: low, medium, high, xhigh, or max (default: medium where supported).")]
+    public string? StrongEffort { get; init; }
+
+    [CommandOption("--worker-effort <LEVEL>")]
+    [Description("Cheap model thinking effort: low, medium, high, xhigh, or max.")]
+    public string? WorkerEffort { get; init; }
+
     [CommandOption("--isolation <MODE>")]
     [Description("Where the worker's code is tested: windows-sandbox, container (Podman/Docker), or host-unsafe (directly on this computer).")]
     public string? Isolation { get; init; }
@@ -101,6 +109,8 @@ public sealed class InitCommand(IAnsiConsole console, IProcessRunner runner, Ser
             CustomName = settings.CustomName,
             Architect = settings.Architect,
             Worker = settings.Worker,
+            StrongEffort = settings.StrongEffort,
+            WorkerEffort = settings.WorkerEffort,
             Isolation = settings.Isolation,
             Acceptance = settings.Tests is null ? null : settings.Tests == "on",
             Yes = settings.Yes || settings.Json,

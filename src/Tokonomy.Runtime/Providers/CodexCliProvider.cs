@@ -1,6 +1,7 @@
 using System.Text;
 using Tokonomy.Core.Net;
 using Tokonomy.Core.Abstractions;
+using Tokonomy.Core.Config;
 using Tokonomy.Runtime.Executors;
 using Tokonomy.Runtime.Process;
 
@@ -33,6 +34,16 @@ public sealed class CodexCliProvider(IProcessRunner runner, string command = "co
             if (!string.IsNullOrWhiteSpace(request.Model))
             {
                 args.AddRange(["--model", request.Model]);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Effort))
+            {
+                if (!ThinkingEfforts.TryParse(request.Effort, out var effort) || effort is null || !ThinkingEfforts.CodexLevels.Contains(effort, StringComparer.Ordinal))
+                {
+                    throw new InvalidOperationException($"Codex does not support thinking effort '{request.Effort}' (supported: {string.Join(", ", ThinkingEfforts.CodexLevels)}).");
+                }
+
+                args.AddRange(["-c", $"model_reasoning_effort={effort}"]);
             }
 
             args.Add("-");

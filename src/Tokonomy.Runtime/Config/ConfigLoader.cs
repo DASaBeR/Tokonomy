@@ -87,6 +87,8 @@ public static class ConfigLoader
                 issues.Add(new(Severity.Error, policyPath, null,
                     $"executors.default '{policy.Executors.Default}' is not defined in {TokonomyConfig.ExecutorsFileName}."));
             }
+
+            issues.AddRange(ValidateEffortsAgainstConnections(policy, executors, policyPath));
         }
 
         return new TokonomyConfig { ConfigDirectory = configDirectory, Policy = policy, Executors = executors, Issues = issues };
@@ -134,6 +136,18 @@ public static class ConfigLoader
         if (string.IsNullOrWhiteSpace(policy.Models.Worker))
         {
             yield return new(Severity.Warning, file, null, "models.worker is not set; `run` will refuse to start.");
+        }
+
+        if (!ThinkingEfforts.TryParse(policy.Models.ArchitectEffort, out _))
+        {
+            yield return new(Severity.Error, file, null,
+                $"models.architect_effort '{policy.Models.ArchitectEffort}' must be low, medium, high, xhigh, or max.");
+        }
+
+        if (!ThinkingEfforts.TryParse(policy.Models.WorkerEffort, out _))
+        {
+            yield return new(Severity.Error, file, null,
+                $"models.worker_effort '{policy.Models.WorkerEffort}' must be low, medium, high, xhigh, or max.");
         }
 
         if (!Uri.TryCreate(policy.Provider.BaseUrl, UriKind.Absolute, out var uri) || (uri.Scheme != "https" && uri.Scheme != "http"))
@@ -360,6 +374,42 @@ public static class ConfigLoader
             else if (!HasValidPathSyntax(reportsDir))
             {
                 yield return new(Severity.Error, file, null, $"reports.dir '{reportsDir}' is not a valid path.");
+            }
+        }
+    }
+
+    private static IEnumerable<ConfigIssue> ValidateEffortsAgainstConnections(Policy policy, ExecutorsFile executors, string policyPath)
+    {
+        if (ThinkingEfforts.TryParse(policy.Models.ArchitectEffort, out var archEffort) && archEffort is not null)
+        {
+            var archModel = string.IsNullOrWhiteSpace(policy.Models.Architect) ? "model" : policy.Models.Architect;
+            if (!ThinkingEfforts.TryResolveArchitectProvider(policy.ArchitectProvider, archModel, archEffort, allowRewriteAgySuffix: false, out _, out _, out var archErr))
+            {
+                yield return new(Severity.Error, policyPath, null, $"models.architect_effort: {archErr}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(policy.Executors.Strong) &&
+                executors.Executors.TryGetValue(policy.Executors.Strong, out var strongDef) &&
+                !ThinkingEfforts.TryResolveExecutor(policy.Executors.Strong, strongDef, archModel, archEffort, allowRewriteAgySuffix: false, out _, out _, out var strongErr))
+            {
+                yield return new(Severity.Error, policyPath, null, $"models.architect_effort: {strongErr}");
+            }
+            else if (string.IsNullOrWhiteSpace(policy.Executors.Strong) &&
+                string.Equals(policy.DefaultMode, "solo", StringComparison.OrdinalIgnoreCase) &&
+                executors.Executors.TryGetValue(policy.Executors.Default, out var soloDef) &&
+                !ThinkingEfforts.TryResolveExecutor(policy.Executors.Default, soloDef, archModel, archEffort, allowRewriteAgySuffix: false, out _, out _, out var soloErr))
+            {
+                yield return new(Severity.Error, policyPath, null, $"models.architect_effort: {soloErr}");
+            }
+        }
+
+        if (ThinkingEfforts.TryParse(policy.Models.WorkerEffort, out var workerEffort) && workerEffort is not null &&
+            executors.Executors.TryGetValue(policy.Executors.Default, out var workerDef))
+        {
+            var workerModel = string.IsNullOrWhiteSpace(policy.Models.Worker) ? "model" : policy.Models.Worker;
+            if (!ThinkingEfforts.TryResolveExecutor(policy.Executors.Default, workerDef, workerModel, workerEffort, allowRewriteAgySuffix: false, out _, out _, out var workerErr))
+            {
+                yield return new(Severity.Error, policyPath, null, $"models.worker_effort: {workerErr}");
             }
         }
     }

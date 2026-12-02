@@ -153,7 +153,8 @@ public sealed record ReviewCommentReport(
     string Model = "",
     ReviewCoverage? Coverage = null,
     bool Unavailable = false,
-    string? UnavailableReason = null);
+    string? UnavailableReason = null,
+    string? Effort = null);
 
 /// <summary>Model-authored failure report template (D-4.1); paired with Tokonomy-owned facts before saving.</summary>
 public sealed record FailureReportContent
@@ -196,4 +197,5 @@ public sealed record ExtraTestsReport(
     IReadOnlyList<GeneratedExtraTest> Accepted,
     IReadOnlyList<DroppedExtraTest> Dropped,
     IReadOnlyList<GateResult> GateResults,
-    string Model = "");
+    string Model = "",
+    string? Effort = null);

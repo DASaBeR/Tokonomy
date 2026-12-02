@@ -90,6 +90,26 @@ public sealed class OpenAiCompatibleProvider : IProvider, IDisposable
             options.ResponseFormat = ChatResponseFormat.Json;
         }
 
+        if (!string.IsNullOrWhiteSpace(request.Effort))
+        {
+            if (!ThinkingEfforts.TryParse(request.Effort, out var effort) || effort is null || !ThinkingEfforts.OpenAiLevels.Contains(effort, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException($"OpenAI-compatible provider does not support thinking effort '{request.Effort}' (supported: {string.Join(", ", ThinkingEfforts.OpenAiLevels)}).");
+            }
+
+            options.Reasoning = new ReasoningOptions
+            {
+                Effort = effort switch
+                {
+                    ThinkingEfforts.Low => ReasoningEffort.Low,
+                    ThinkingEfforts.Medium => ReasoningEffort.Medium,
+                    ThinkingEfforts.High => ReasoningEffort.High,
+                    ThinkingEfforts.XHigh => ReasoningEffort.ExtraHigh,
+                    _ => throw new InvalidOperationException($"Unsupported reasoning effort '{effort}'."),
+                },
+            };
+        }
+
         ChatMessage[] messages =
         [
             new(ChatRole.System, request.System),

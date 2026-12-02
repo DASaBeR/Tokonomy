@@ -74,7 +74,7 @@ public static class PlanPurposes
 /// needs once, checks the plan's engineering quality deterministically, has a separate call critique it and revises it
 /// (bounded). Every call is returned so the caller can record it in the ledger, even on failure.
 /// </summary>
-public sealed class Planner(IProvider provider, string model)
+public sealed class Planner(IProvider provider, string model, string? effort = null)
 {
     internal const string SystemPrompt = """
         You are the architect in a cost-sensitive coding pipeline. A cheaper model will implement your plan one unit
@@ -237,7 +237,7 @@ public sealed class Planner(IProvider provider, string model)
         var planText = "";
         for (var attempt = 1; attempt <= 2; attempt++)
         {
-            var response = await provider.CompleteAsync(new ProviderRequest(model, system, user, JsonOutput: true), ct);
+            var response = await provider.CompleteAsync(new ProviderRequest(model, system, user, JsonOutput: true, Effort: effort), ct);
             calls.Add(response);
             purposes.Add(PlanPurposes.Planning);
 
@@ -407,7 +407,7 @@ public sealed class Planner(IProvider provider, string model)
         try
         {
             var prompt = PlanCritic.Build(s.Task, s.RepoContext, PlanJson.Describe(contract), assessment.Issues);
-            var response = await provider.CompleteAsync(new ProviderRequest(model, PlanCritic.System, prompt, JsonOutput: true), ct);
+            var response = await provider.CompleteAsync(new ProviderRequest(model, PlanCritic.System, prompt, JsonOutput: true, Effort: effort), ct);
             s.Calls.Add(response);
             s.Purposes.Add(PlanPurposes.Critique);
             return PlanCritic.Parse(response.Text);
@@ -433,7 +433,7 @@ public sealed class Planner(IProvider provider, string model)
             Return the complete corrected plan as a JSON object only (all units, not just the changed ones). Fix every
             problem and keep what was right.
             """;
-        var response = await provider.CompleteAsync(new ProviderRequest(model, s.System, prompt, JsonOutput: true), ct);
+        var response = await provider.CompleteAsync(new ProviderRequest(model, s.System, prompt, JsonOutput: true, Effort: effort), ct);
         s.Calls.Add(response);
         s.Purposes.Add(PlanPurposes.Revision);
         var (contract, errors) = Parse(s.Task, response.Text, s.AcceptanceDir);

@@ -24,7 +24,7 @@ public class SqliteLedgerTests
         using var tmp = new TempDir();
         using var ledger = new SqliteLedger(Path.Combine(tmp.Path, "ledger.db"));
 
-        Assert.Equal(7, ledger.SchemaVersion);
+        Assert.Equal(8, ledger.SchemaVersion);
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public class SqliteLedgerTests
         }
 
         using var ledger = new SqliteLedger(path);
-        Assert.Equal(7, ledger.SchemaVersion);
+        Assert.Equal(8, ledger.SchemaVersion);
         Assert.Equal("old-task", ledger.GetRun("legacy-run")!.TaskId);
         Assert.Null(ledger.GetRun("legacy-run")!.Mode);
 
@@ -85,7 +85,7 @@ public class SqliteLedgerTests
         }
 
         using var ledger = new SqliteLedger(path);
-        Assert.Equal(7, ledger.SchemaVersion);
+        Assert.Equal(8, ledger.SchemaVersion);
         var oldRun = ledger.GetRun("v5-run")!;
         Assert.Equal("4", oldRun.Strategy);
         Assert.Null(oldRun.Mode);
@@ -143,7 +143,7 @@ public class SqliteLedgerTests
         }
 
         using var ledger = new SqliteLedger(path);
-        Assert.Equal(7, ledger.SchemaVersion);
+        Assert.Equal(8, ledger.SchemaVersion);
         var existing = ledger.GetRun("v6-existing")!;
         Assert.Equal("review", existing.Mode);
         Assert.Null(existing.ArchitectModel);
@@ -184,6 +184,107 @@ public class SqliteLedgerTests
         Assert.Equal(32_000, sample.DurationMs);
         Assert.Equal("strong", sample.ArchitectModel);
         Assert.Equal("cheap", sample.WorkerModel);
+    }
+
+    [Fact]
+    public void Migrates_v7_database_with_existing_data_to_v8_and_persists_effort()
+    {
+        using var tmp = new TempDir();
+        var path = Path.Combine(tmp.Path, "ledger.db");
+        var migrations = (string[])typeof(SqliteLedger).GetField("Migrations", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        using (var conn = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = string.Concat(migrations.Take(7)) + """
+                INSERT INTO runs(id, strategy, mode, architect_model, worker_model, extra_tests, task_id, repo, base_sha, status, started, cost_source)
+                VALUES('v7-existing', 'review', 'review', 'claude-opus-5-5', 'gemini-4-hydrogen-medium', 'risky_units', 'legacy-v7', '.', 'sha0', 'Pass', '2026-12-01T10:00:00Z', 'Estimated');
+                INSERT INTO units(id, run_id, name, status, attempts, takeovers, size_bucket, language, estimate_low_micros, estimate_high_micros, estimate_method, algorithm_version)
+                VALUES('U1', 'v7-existing', 'Old unit', 'accepted', 1, 0, 'M', 'Python', 40000, 90000, 'rough', 'est-v1');
+                INSERT INTO llm_calls(run_id, unit_id, role, model, input_tokens, output_tokens, cached_tokens, usd_micros, source, purpose)
+                VALUES('v7-existing', 'U1', 'Architect', 'claude-opus-5-5', 1000, 200, 0, 15000, 'Estimated', 'planning');
+                INSERT INTO bench_results(bench_id, task_id, strategy, repeat, run_id, run_status, accepted, usd_micros, cost_source, duration_ms, note)
+                VALUES('bench-old', 'T1', 'review', 1, 'v7-existing', 'Pass', 1, 15000, 'Estimated', 5000, NULL);
+                PRAGMA user_version = 7;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using var ledger = new SqliteLedger(path);
+        Assert.Equal(8, ledger.SchemaVersion);
+
+        var oldRun = ledger.GetRun("v7-existing")!;
+        Assert.Equal("claude-opus-5-5", oldRun.ArchitectModel);
+        Assert.Null(oldRun.ArchitectEffort);
+        Assert.Null(oldRun.WorkerEffort);
+        Assert.Single(ledger.ListHistoricalUnitSamples("review", "M", "Python"));
+        var oldBench = Assert.Single(ledger.ListBenchResults("bench-old"));
+        Assert.Null(Assert.Single(oldBench.Models).Effort);
+
+        // New v8 runs and calls store effort per run and per call, and bench ModelUsage groups by (model, effort).
+        ledger.StartRun(new RunRecord
+        {
+            Id = "v8-run",
+            Strategy = "review",
+            Mode = "review",
+            ArchitectModel = "claude-opus-5-5",
+            ArchitectEffort = "medium",
+            WorkerModel = "gemini-4-hydrogen-medium",
+            WorkerEffort = "medium",
+            ExtraTests = "risky_units",
+            TaskId = "t8",
+            Repo = tmp.Path,
+            BaseSha = "sha1",
+            Status = RunStatus.Pass,
+            Started = DateTimeOffset.UtcNow,
+        });
+        ledger.RecordLlmCall(new LlmCallRecord
+        {
+            RunId = "v8-run",
+            UnitId = "U1",
+            Role = LlmRole.Architect,
+            Model = "claude-opus-5-5",
+            Effort = "medium",
+            InputTokens = 500,
+            OutputTokens = 100,
+            Usd = 0.01m,
+            Source = CostSource.Estimated,
+            Purpose = CallPurposes.UnitReviewComments,
+        });
+        ledger.RecordLlmCall(new LlmCallRecord
+        {
+            RunId = "v8-run",
+            UnitId = "U1",
+            Role = LlmRole.Architect,
+            Model = "claude-opus-5-5",
+            Effort = "high",
+            InputTokens = 700,
+            OutputTokens = 200,
+            Usd = 0.02m,
+            Source = CostSource.Estimated,
+            Purpose = CallPurposes.FinalReview,
+        });
+        ledger.RecordBenchResult(new BenchResultRecord
+        {
+            BenchId = "bench-v8",
+            TaskId = "T1",
+            Strategy = "review",
+            Repeat = 1,
+            RunId = "v8-run",
+            RunStatus = RunStatus.Pass,
+            Accepted = true,
+            Usd = 0.03m,
+            CostSource = CostSource.Estimated,
+            Duration = TimeSpan.FromSeconds(10),
+        });
+
+        var v8Run = ledger.GetRun("v8-run")!;
+        Assert.Equal("medium", v8Run.ArchitectEffort);
+        Assert.Equal("medium", v8Run.WorkerEffort);
+        var benchRow = Assert.Single(ledger.ListBenchResults("bench-v8"));
+        Assert.Equal(2, benchRow.Models.Count);
+        Assert.Contains(benchRow.Models, m => m.Model == "claude-opus-5-5" && m.Effort == "medium" && m.InputTokens == 500);
+        Assert.Contains(benchRow.Models, m => m.Model == "claude-opus-5-5" && m.Effort == "high" && m.InputTokens == 700);
     }
 
     [Fact]

@@ -240,6 +240,43 @@ public sealed class EstimateTests
         Assert.True(eMultiRisk.Modes[ExecutionMode.Supervise].HighUsd <= 0.40m);
     }
 
+    [Fact]
+    public void HistoryEstimator_groups_by_model_and_effort_separately()
+    {
+        using var tmp = new TempDir();
+        using var ledger = new SqliteLedger(Path.Combine(tmp.Path, "ledger.db"));
+        var repo = Path.Combine(tmp.Path, "repo");
+        var sizing = new UnitSizing(UnitSizeBucket.S, "C#", 70, 2800);
+
+        for (var i = 0; i < 5; i++)
+        {
+            SeedHistoricalUnit(ledger, $"med-{i}", repo, "review", "strong", "cheap", "risky_units", "S", "C#",
+                "accepted", RunStatus.Pass, 1, 0, 0.12m, 20, architectEffort: "medium", workerEffort: "medium");
+            SeedHistoricalUnit(ledger, $"low-{i}", repo, "review", "strong", "cheap", "risky_units", "S", "C#",
+                "accepted", RunStatus.Pass, 1, 0, 0.03m, 10, architectEffort: "low", workerEffort: "low");
+            SeedHistoricalUnit(ledger, $"def-{i}", repo, "review", "strong", "cheap", "risky_units", "S", "C#",
+                "accepted", RunStatus.Pass, 1, 0, 0.25m, 30, architectEffort: null, workerEffort: null);
+        }
+
+        var medPolicy = DefaultPolicy();
+        medPolicy.Models.ArchitectEffort = "medium";
+        medPolicy.Models.WorkerEffort = "medium";
+        var medStats = HistoryEstimator.Evaluate(ExecutionMode.Review, sizing, medPolicy, repo, ledger);
+        Assert.Equal(5, medStats.ValidSampleCount);
+        Assert.Equal(0.12m, medStats.LowUsd);
+
+        var lowPolicy = DefaultPolicy();
+        lowPolicy.Models.ArchitectEffort = "low";
+        lowPolicy.Models.WorkerEffort = "low";
+        var lowStats = HistoryEstimator.Evaluate(ExecutionMode.Review, sizing, lowPolicy, repo, ledger);
+        Assert.Equal(5, lowStats.ValidSampleCount);
+        Assert.Equal(0.03m, lowStats.LowUsd);
+
+        var defStats = HistoryEstimator.Evaluate(ExecutionMode.Review, sizing, DefaultPolicy(), repo, ledger);
+        Assert.Equal(5, defStats.ValidSampleCount);
+        Assert.Equal(0.25m, defStats.LowUsd);
+    }
+
     private static void SeedHistoricalUnit(
         SqliteLedger ledger,
         string runId,
@@ -255,7 +292,9 @@ public sealed class EstimateTests
         int attempts,
         int takeovers,
         decimal usd,
-        int durationSec)
+        int durationSec,
+        string? architectEffort = null,
+        string? workerEffort = null)
     {
         ledger.StartRun(new RunRecord
         {
@@ -263,7 +302,9 @@ public sealed class EstimateTests
             Strategy = mode,
             Mode = mode,
             ArchitectModel = architectModel,
+            ArchitectEffort = architectEffort,
             WorkerModel = workerModel,
+            WorkerEffort = workerEffort,
             ExtraTests = extraTests,
             TaskId = "hist",
             Repo = repo,
