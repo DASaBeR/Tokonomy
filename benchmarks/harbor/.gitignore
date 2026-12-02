@@ -1,0 +1,5 @@
+dist/
+agy-state/
+jobs-output/
+__pycache__/
+*.pyc

@@ -1,0 +1,52 @@
+# Executors for the Harbor benchmark (P8): only the two that the pre-registered arms use. Derived from
+# examples/.tokonomy-pilot/executors.yaml; see that file for the full commentary on every field.
+#
+# claude-code-sub: the strong model on the Claude Code subscription. The adapter fills the allowed-tools placeholder at
+# the end of cmd with the same --allowedTools value the `direct` arm uses, so the strong executor and the baseline
+# get the same permissions.
+# antigravity: the worker on the Antigravity subscription (agy logs in through a keyring, see NOTES.md). The adapter
+# fills the permission placeholder with the same agy flags the cheap-alone arm uses (open shell: auto-approve).
+
+executors:
+  claude-code-sub:
+    cmd: ["claude", "-p", "{prompt}", "--output-format", "json", "--permission-mode", "acceptEdits", "--no-session-persistence",
+          "--setting-sources", "", "--strict-mcp-config"__ALLOWED_TOOLS_FLAGS__]
+    model_args: ["--model", "{model}"]
+    effort_args: ["--effort", "{effort}"]
+    brief_file: CLAUDE.md
+    version_cmd: ["claude", "--version"]
+    tested_version: "2.1.316"
+    usage_format: claude-json
+    capabilities:
+      headless: true
+      model_override: true
+      structured_output: true
+      session_resume: false
+      reports_tokens: true
+      permission_modes: true
+      proxy_routable: false
+
+  antigravity:
+    cmd: ["/opt/p8/with-keyring.sh", "agy", "-p", "{prompt}", "--output-format", "stream-json", "--settings", "{settings_file}"__AGY_PERMISSION_FLAGS__]
+    model_args: ["--model", "{model}"]
+    brief_file: AGENTS.md
+    version_cmd: ["agy", "--version"]
+    tested_version: "1.5.22"
+    usage_format: agy-json
+    verify_model: true
+    permissions:
+      commands: []
+      allow_gate_commands: true
+      scope_files_to_worktree: true
+      deny_temp_writes: false     # the workspace is inside the container's temp-free workdir; nothing to protect here
+      deny_temp_reads: false
+      allow: []
+      deny: []
+    capabilities:
+      headless: true
+      model_override: true
+      structured_output: true
+      session_resume: false
+      reports_tokens: true
+      permission_modes: true
+      proxy_routable: false

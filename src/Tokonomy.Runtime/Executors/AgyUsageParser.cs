@@ -152,7 +152,7 @@ public static class AgyRunParser
             usage.Add(new WorkerUsage(
                 string.IsNullOrWhiteSpace(label) ? "agy" : label,
                 Long(u, "input_tokens"),
-                Long(u, "output_tokens") + Long(u, "thinking_tokens"),
+                Long(u, "output_tokens"),   // agy output_tokens already includes thinking (total = input + output)
                 Long(u, "cache_read_tokens"),
                 null));
         }

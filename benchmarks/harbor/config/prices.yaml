@@ -1,0 +1,24 @@
+# USD per million tokens. Both models run on subscriptions, so nothing is billed per token; these are
+# API-EQUIVALENT figures that make cost per successful task comparable. Read results as "what this would cost on a
+# metered API", not as money spent.
+#
+# gemini-4-hydrogen-medium: agy reports tokens but no cost. Price used: $1.50 input, $7.50 output, $0.075 cached input
+# per million tokens (Gemini 4 Hydrogen, standard tier; thinking tokens are priced as output, and agy counts them in the
+# output total). UNVERIFIED: this comes from third-party price trackers (apidog.com, pricepertoken.com, tokencost.app,
+# read 2026-12-02), not from Google's own pricing page. Confirm it at https://ai.google.dev/gemini-api/pricing before
+# any published result. The effort level changes how many tokens are used, not the rate.
+#
+# claude-opus-5-5: not listed on purpose. Claude Code reports its own API-equivalent cost for every call, and Tokonomy
+# uses that figure for the architect and for Opus working alone.
+
+models:
+  gemini-4-hydrogen-medium:
+    input: 1.50
+    cached_input: 0.075
+    output: 7.50
+
+  # Judge only (AvalAI, metered, real money). AvalAI price list 2026-11-15, USD per million tokens.
+  deepseek-v4.1-flash:
+    input: 0.15
+    cached_input: 0.003
+    output: 0.60

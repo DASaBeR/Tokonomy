@@ -10,7 +10,7 @@ namespace Tokonomy.Runtime.Tests;
 public sealed class AgyUsageParserTests
 {
     private const string Sample =
-        """{"conversation_id":"c1","status":"SUCCESS","response":"ok\n","duration_seconds":2.7,"num_turns":1,"usage":{"input_tokens":7046,"output_tokens":10,"thinking_tokens":5,"cache_read_tokens":100,"total_tokens":7061}}""";
+        """{"conversation_id":"c1","status":"SUCCESS","response":"ok\n","duration_seconds":2.7,"num_turns":1,"usage":{"input_tokens":7046,"output_tokens":10,"thinking_tokens":5,"cache_read_tokens":100,"total_tokens":7056}}""";
 
     [Fact]
     public void Reads_tokens_and_takes_the_model_from_the_run()
@@ -18,7 +18,7 @@ public sealed class AgyUsageParserTests
         var usage = Assert.Single(AgyUsageParser.Parse(Sample, "gemini-3.8-flash-low"));
         Assert.Equal("gemini-3.8-flash-low", usage.Model);
         Assert.Equal(7046, usage.InputTokens);
-        Assert.Equal(15, usage.OutputTokens);
+        Assert.Equal(10, usage.OutputTokens);   // output already includes thinking
         Assert.Equal(100, usage.CachedTokens);
         Assert.Null(usage.Usd);
     }

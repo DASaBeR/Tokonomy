@@ -1,0 +1,42 @@
+# Tokonomy policy for the Harbor benchmark (P8). Copied into each trial's repo as .tokonomy/policy.yaml by the adapter,
+# which fills the double-underscore placeholders from the task kwargs. Derived from examples/.tokonomy-pilot/.
+#
+# Models are fixed by the pre-registration. A trial that ran with any other model or effort is invalid.
+models:
+  architect: "claude-opus-5-5"
+  architect_effort: medium
+  worker: "gemini-4-hydrogen-medium"   # the effort is part of the agy model id
+
+architect_provider: { kind: claude-cli }
+
+executors:
+  default: antigravity
+  strong: claude-code-sub
+
+prepare: []
+
+# Gates are argument arrays. The adapter inserts the task's visible test command (none if the task has none).
+gates: __GATES__
+
+escalation:
+  max_retries_per_unit: 2
+  max_takeovers_per_unit: 1
+  protected_paths: []
+  max_diff_lines: 400
+  review_on_new_dependency: true
+  worker_timeout_seconds: __WORKER_TIMEOUT__
+
+budget:
+  max_usd_per_task: __MAX_USD__   # hard abort per trial (API-equivalent estimate); set by the pre-registration
+  max_architect_token_share: 0.30
+
+isolation:
+  worker_env_allow: []
+
+# The Harbor container is the isolation boundary: nested sandboxes or containers are not possible inside it.
+# This is recorded in every manifest and in the results document. It is NOT the product default.
+gate_execution:
+  provider: host-unsafe
+  network_policy: full
+  prepare_network: full
+  toolchains: []

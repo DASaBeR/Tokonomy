@@ -72,7 +72,7 @@ public class AgyRunParserTests
         var usage = Assert.Single(report.Usage);
         Assert.Equal(AgyFixtures.Model, usage.Model);        // labelled with the model the session reported
         Assert.Equal(14453, usage.InputTokens);
-        Assert.Equal(448 + 314, usage.OutputTokens);        // thinking counts as output
+        Assert.Equal(448, usage.OutputTokens);        // output already includes thinking (total 14901 = 14453 + 448)
         Assert.Equal(["read_file", "edit_file"], report.Tools.Select(t => t.Name));
         Assert.All(report.Tools, t => Assert.Equal("DONE", t.State));   // ACTIVE then DONE is one call, final state kept
         Assert.Empty(report.DeniedActions);
@@ -624,7 +624,7 @@ public class ConfigExecutorAgyTests
         Assert.Null(result.Fault);
         Assert.Equal(AgyFixtures.Model, result.ReportedModel);
         Assert.Equal("c1", result.Audit!.ConversationId);
-        Assert.Equal(762, Assert.Single(result.Usage).OutputTokens);
+        Assert.Equal(448, Assert.Single(result.Usage).OutputTokens);
     }
 
     [Fact]
