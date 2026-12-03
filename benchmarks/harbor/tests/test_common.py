@@ -35,6 +35,7 @@ class CommandBuilding(unittest.TestCase):
         self.assertIn("--model claude-opus-5-5", cmd)
         self.assertIn("--effort medium", cmd)
         self.assertIn("--allowedTools Bash", cmd)  # open shell, the pre-registered default
+        self.assertIn("--permission-mode bypassPermissions", cmd)
 
     def test_shell_profiles(self):
         gate = "python -m unittest discover -s tests"
@@ -103,9 +104,16 @@ class Rendering(unittest.TestCase):
         self.assertNotIn('"--allowedTools"', without)  # the comment may mention the flag; the cmd must not carry it
         self.assertNotIn("__", without)
         open_ = c.render_executors(text, allowed_tools="Bash")
-        self.assertIn('"{settings_file}", "--dangerously-skip-permissions"]', open_)
+        self.assertEqual(open_.count("allow_all_commands: true"), 2)  # both executors, the product's own open-shell switch
+        self.assertNotIn("--sandbox", open_)
+        self.assertNotIn("dangerously", open_)  # the product adds that flag itself under allow_all_commands
         gated = c.render_executors(text, allowed_tools="Bash(python -m unittest:*)", shell="gate")
+        self.assertEqual(gated.count("allow_all_commands: false"), 2)
         self.assertIn('"{settings_file}", "--sandbox"]', gated)
+
+    def test_policy_lets_the_claude_login_variable_through(self):
+        text = (CONFIG / "policy.yaml").read_text()
+        self.assertIn('worker_env_allow: ["P8_CLAUDE_LOGIN", "IS_SANDBOX"]', text)
 
     def test_consents_yaml_shape(self):
         y = c.consents_yaml({"claude-code-sub": "2.1.316", "antigravity": None}, "2026-12-02T10:00:00Z")
@@ -159,6 +167,16 @@ class Parsing(unittest.TestCase):
         self.assertEqual((p["n_input_tokens"], p["n_output_tokens"], p["thinking_tokens"]), (10541, 22, 20))  # output already includes thinking
         self.assertTrue(p["has_result"])
         self.assertFalse(c.parse_agy_stream("")["has_result"])
+
+    def test_agy_cache_is_separate_from_input(self):
+        # numbers from a real cheap-alone result: cached tokens exceed input tokens, so they cannot be part of it
+        line = json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {
+            "input_tokens": 32599, "output_tokens": 3703, "thinking_tokens": 1567, "cache_read_tokens": 94179, "total_tokens": 36302}}})
+        p = c.parse_agy_stream(line)
+        self.assertEqual((p["n_input_tokens"], p["n_cache_tokens"]), (32599 + 94179, 94179))
+        cost = c.price_tokens(p["n_input_tokens"], p["n_cache_tokens"], p["n_output_tokens"],
+                              {"input": 1.5, "cached_input": 0.075, "output": 7.5})
+        self.assertAlmostEqual(cost, (32599 * 1.5 + 94179 * 0.075 + 3703 * 7.5) / 1e6)
 
     def test_price_tokens(self):
         price = {"input": 1.5, "cached_input": 0.075, "output": 7.5}

@@ -1,0 +1,41 @@
+- 2026-12-02 23:14:20Z start: 10 trials, seed 20261202, pause 60s, order: roombook:back-to-back/direct/r1, tb:polyglot-c-py/supervise/r1, tb:polyglot-c-py/cheap-alone/r1, tb:polyglot-c-py/review/r1, tb:polyglot-c-py/direct/r1, roombook:back-to-back/review/r1, tb:polyglot-c-py/solo/r1, roombook:back-to-back/solo/r1, roombook:back-to-back/cheap-alone/r1, roombook:back-to-back/supervise/r1
+- 2026-12-02 23:14:20Z trial 1/10 start: roombook:back-to-back direct r1
+- 2026-12-02 23:15:54Z trial 1/10 done: reward=1.0 cost=0.22904499999999997 seconds=94 infra=False (None)
+- 2026-12-02 23:16:55Z trial 2/10 start: tb:polyglot-c-py supervise r1
+- 2026-12-02 23:20:06Z trial 2/10 done: reward=None cost=None seconds=192 infra=True (no arm.json or exception (NonZeroAgentExitCodeError))
+- 2026-12-02 23:21:07Z trial 3/10 start: tb:polyglot-c-py cheap-alone r1
+- 2026-12-02 23:23:43Z trial 3/10 done: reward=None cost=None seconds=156 infra=True (no arm.json or exception (NonZeroAgentExitCodeError))
+- 2026-12-02 23:24:43Z trial 4/10 start: tb:polyglot-c-py review r1
+- 2026-12-02 23:27:52Z trial 4/10 done: reward=None cost=None seconds=189 infra=True (no arm.json or exception (NonZeroAgentExitCodeError))
+- 2026-12-02 23:27:52Z 3 infra failures in a row: stopping; tell the owner (do not burn quota)
+- 2026-12-02 resume after adapter fix: empty /app needs an --allow-empty baseline commit (trials 2-4 failed in setup, no model call)
+- 2026-12-02 23:28:42Z start: 9 trials, seed 20261202, pause 60s, order: tb:polyglot-c-py/supervise/r1, tb:polyglot-c-py/cheap-alone/r1, tb:polyglot-c-py/review/r1, tb:polyglot-c-py/direct/r1, roombook:back-to-back/review/r1, tb:polyglot-c-py/solo/r1, roombook:back-to-back/solo/r1, roombook:back-to-back/cheap-alone/r1, roombook:back-to-back/supervise/r1
+- 2026-12-02 23:28:43Z trial 1/9 start: tb:polyglot-c-py supervise r1
+- 2026-12-02 23:30:32Z trial 1/9 done: reward=None cost=None seconds=110 infra=True (no arm.json or exception (NonZeroAgentExitCodeError))
+- 2026-12-02 23:31:32Z trial 2/9 start: tb:polyglot-c-py cheap-alone r1
+- 2026-12-02 23:35:26Z trial 2/9 done: reward=1.0 cost=0.0803703 seconds=233 infra=False (None)
+- 2026-12-02 23:36:26Z trial 3/9 start: tb:polyglot-c-py review r1
+- 2026-12-02 23:39:02Z trial 3/9 done: reward=None cost=None seconds=156 infra=True (no arm.json or exception (NonZeroAgentExitCodeError))
+- 2026-12-02 23:40:03Z trial 4/9 start: tb:polyglot-c-py direct r1
+- 2026-12-02 23:42:52Z trial 4/9 done: reward=0.0 cost=0.18447760000000002 seconds=169 infra=False (None)
+- 2026-12-02 23:43:52Z trial 5/9 start: roombook:back-to-back review r1
+- 2026-12-02 23:47Z adapter edit during run: apt/curl retries (trials 1 and 3 of the resume failed in setup: proxy refused connections during apt, no model call). Applies to trials started after this line.
+- 2026-12-02 23:49:36Z trial 5/9 done: reward=1.0 cost=0.881827 seconds=344 infra=False (None)
+- 2026-12-02 23:50:36Z trial 6/9 start: tb:polyglot-c-py solo r1
+- 2026-12-02 23:56:34Z trial 6/9 done: reward=0.0 cost=0.39429 seconds=358 infra=False (None)
+- 2026-12-02 23:57:35Z trial 7/9 start: roombook:back-to-back solo r1
+- 2026-12-03 00:02:27Z trial 7/9 done: reward=0.0 cost=0.549395 seconds=292 infra=False (None)
+- 2026-12-03 00:03:27Z trial 8/9 start: roombook:back-to-back cheap-alone r1
+- 2026-12-03 00:05:25Z trial 8/9 done: reward=None cost=None seconds=118 infra=True (no arm.json or exception (NetworkConnectionError))
+- 2026-12-03 00:06:26Z trial 9/9 start: roombook:back-to-back supervise r1
+- 2026-12-03 00:12:05Z trial 9/9 done: reward=1.0 cost=0.725021 seconds=340 infra=False (None)
+- 2026-12-03 00:12:05Z finished
+- 2026-12-03 resume 2: re-run the 3 infra trials (tb supervise, tb review, roombook cheap-alone NetworkConnectionError)
+- 2026-12-03 00:12:29Z start: 3 trials, seed 20261202, pause 60s, order: tb:polyglot-c-py/supervise/r1, tb:polyglot-c-py/review/r1, roombook:back-to-back/cheap-alone/r1
+- 2026-12-03 00:12:30Z trial 1/3 start: tb:polyglot-c-py supervise r1
+- 2026-12-03 00:19:18Z trial 1/3 done: reward=1.0 cost=0.503345 seconds=408 infra=False (None)
+- 2026-12-03 00:20:18Z trial 2/3 start: tb:polyglot-c-py review r1
+- 2026-12-03 00:25:05Z trial 2/3 done: reward=0.0 cost=0.184315 seconds=287 infra=False (None)
+- 2026-12-03 00:26:05Z trial 3/3 start: roombook:back-to-back cheap-alone r1
+- 2026-12-03 00:28:23Z trial 3/3 done: reward=None cost=None seconds=138 infra=True (no arm.json or exception (NetworkConnectionError))
+- 2026-12-03 00:28:23Z finished

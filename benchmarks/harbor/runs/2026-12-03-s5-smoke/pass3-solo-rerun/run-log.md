@@ -1,0 +1,6 @@
+- 2026-12-03 01:32:12Z start: 2 trials, seed 20261202, pause 60s, order: tb:polyglot-c-py/solo/r1, roombook:back-to-back/solo/r1
+- 2026-12-03 01:32:12Z trial 1/2 start: tb:polyglot-c-py solo r1
+- 2026-12-03 01:38:08Z trial 1/2 done: reward=1.0 cost=0.471114 seconds=356 infra=False (None)
+- 2026-12-03 01:39:09Z trial 2/2 start: roombook:back-to-back solo r1
+- 2026-12-03 01:43:45Z trial 2/2 done: reward=1.0 cost=0.749398 seconds=276 infra=False (None)
+- 2026-12-03 01:43:45Z finished

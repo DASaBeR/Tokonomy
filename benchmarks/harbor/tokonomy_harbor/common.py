@@ -114,7 +114,7 @@ def claude_direct_command(
     argv = [
         "claude", "-p", f'"${INSTRUCTION_ENV}"',
         "--output-format", "json",
-        "--permission-mode", "acceptEdits",
+        "--permission-mode", "bypassPermissions" if shell == "open" else "acceptEdits",
         "--no-session-persistence",
         "--setting-sources", '""',
         "--strict-mcp-config",
@@ -187,11 +187,18 @@ def render_policy(template: str, *, gate_command: str | None, max_usd_per_task: 
 
 
 def render_executors(template: str, *, allowed_tools: str | None, shell: str = "open") -> str:
-    """Fill the bench executors template: the strong executor gets the same allowed tools as the direct arm, and the
-    worker the same agy permission flags as the cheap-alone arm."""
+    """Fill the bench executors template. ``open`` sets the product's own ``allow_all_commands`` on both executors (Claude
+    Code gets bypassPermissions, agy gets --dangerously-skip-permissions and no --sandbox, and the per-unit shell approval
+    that stops a non-interactive run is skipped). ``gate`` keeps agy's --sandbox and the allowed-tools list."""
+    if shell not in SHELL_PROFILES:
+        raise ValueError(f"shell must be one of {SHELL_PROFILES}")
     flags = f', "--allowedTools", {json.dumps(allowed_tools)}' if allowed_tools else ""
-    agy = "".join(f", {json.dumps(f)}" for f in agy_permission_flags(shell))
-    out = template.replace("__ALLOWED_TOOLS_FLAGS__", flags).replace("__AGY_PERMISSION_FLAGS__", agy)
+    sandbox = "" if shell == "open" else ', "--sandbox"'
+    out = (
+        template.replace("__ALLOWED_TOOLS_FLAGS__", flags)
+        .replace("__AGY_SANDBOX_FLAG__", sandbox)
+        .replace("__ALLOW_ALL__", "true" if shell == "open" else "false")
+    )
     if re.search(r"__[A-Z_]+__", out):
         raise ValueError("executors template has an unfilled placeholder")
     return out
@@ -245,6 +252,7 @@ def parse_claude_json(text: str) -> dict[str, Any]:
     fresh = int(usage.get("input_tokens") or 0)
     return {
         "is_error": bool(doc.get("is_error")),
+        "api_error_status": doc.get("api_error_status"),
         "cost_usd": float(doc.get("total_cost_usd") or 0),
         "n_input_tokens": fresh + cache_read + cache_create,  # Harbor's field includes cached tokens
         "n_cache_tokens": cache_read,
@@ -275,7 +283,9 @@ def parse_agy_stream(text: str) -> dict[str, Any]:
         "model": model,
         "status": (result or {}).get("status"),
         "response": (result or {}).get("response"),
-        "n_input_tokens": int(usage.get("input_tokens") or 0),
+        # agy reports cached tokens separately from input (a real result had 94179 cached against 32599 input), the way
+        # Tokonomy's own pricing reads them, so Harbor's field (input including cached) is their sum.
+        "n_input_tokens": int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0),
         "n_cache_tokens": int(usage.get("cache_read_tokens") or 0),
         # output_tokens already includes thinking: a real result had total 10563 = input 10541 + output 22 (thinking 20).
         "n_output_tokens": int(usage.get("output_tokens") or 0),
@@ -300,6 +310,22 @@ _INFRA_PATTERNS: list[tuple[str, str]] = [
     (r"could not resolve host|connection (refused|timed out|reset)|network is unreachable|ETIMEDOUT|ECONNRESET|ENOTFOUND|proxy (error|connect)", "network or proxy problem"),
     (r"overloaded_error|503 service|502 bad gateway|upstream connect error", "provider outage"),
 ]
+
+
+_INFRA_HTTP_STATUS = {
+    401: "login or token problem", 403: "login or token problem", 408: "network or proxy problem",
+    429: "rate or usage limit", 500: "provider outage", 502: "provider outage", 503: "provider outage",
+    504: "provider outage", 529: "provider outage",
+}
+
+
+def classify_api_status(status: Any) -> tuple[bool, str | None]:
+    """Infra verdict from a structured HTTP status in a CLI result (Claude's ``api_error_status``), never from text."""
+    try:
+        reason = _INFRA_HTTP_STATUS.get(int(status))
+    except (TypeError, ValueError):
+        return False, None
+    return (True, f"{reason} (HTTP {int(status)})") if reason else (False, None)
 
 
 def classify_infra(*texts: str | None) -> tuple[bool, str | None]:

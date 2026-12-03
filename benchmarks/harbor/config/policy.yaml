@@ -31,7 +31,10 @@ budget:
   max_architect_token_share: 0.30
 
 isolation:
-  worker_env_allow: []
+  # the claude shim reads the subscription token from this variable (its name does not look secret, so it passes the
+  # scrub); executors only see allowlisted variables, so without this entry a Claude Code worker is not logged in
+  # IS_SANDBOX lets Claude Code run with --dangerously-skip-permissions as root, which every Harbor container is.
+  worker_env_allow: ["P8_CLAUDE_LOGIN", "IS_SANDBOX"]
 
 # The Harbor container is the isolation boundary: nested sandboxes or containers are not possible inside it.
 # This is recorded in every manifest and in the results document. It is NOT the product default.

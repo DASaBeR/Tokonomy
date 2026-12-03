@@ -133,7 +133,11 @@ class _BenchAgent(BaseInstalledAgent):
         await self.exec_as_root(
             environment,
             "if command -v apt-get >/dev/null; then "
-            f"apt-get update -qq && apt-get install -y -qq --no-install-recommends {packages} >/dev/null; "
+            # The proxy path from a container drops connections now and then (seen in the smoke run), so the whole
+            # step is retried, not only single downloads.
+            "ok=0; for attempt in 1 2 3 4; do "
+            f"if apt-get -o Acquire::Retries=5 update -qq && apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends {packages} >/dev/null; "
+            "then ok=1; break; fi; echo \"apt attempt $attempt failed, retrying\" >&2; sleep 15; done; [ $ok = 1 ]; "
             "else echo 'only Debian/Ubuntu based task images are supported' >&2; exit 1; fi",
             env=self._env_for_install(),
             timeout_sec=900,
@@ -149,7 +153,7 @@ class _BenchAgent(BaseInstalledAgent):
         if self.NEEDS_CLAUDE or self.NEEDS_TOKONOMY:
             await self.exec_as_root(
                 environment,
-                f"curl -fsSL https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s -- {CLAUDE_VERSION} "
+                f"curl -fsSL --retry 5 --retry-delay 3 https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s -- {CLAUDE_VERSION} "
                 ">/dev/null 2>&1 && mkdir -p /opt/p8 && ln -sf \"$(readlink -f \"$HOME/.local/bin/claude\")\" /opt/p8/claude-real && "
                 f"printf '%s\\n' {shlex.quote(CLAUDE_SHIM)} > /usr/local/bin/claude && chmod +x /usr/local/bin/claude && claude --version",
                 env=self._env_for_install(),
@@ -158,7 +162,7 @@ class _BenchAgent(BaseInstalledAgent):
         if self.NEEDS_AGY:
             await self.exec_as_root(
                 environment,
-                "curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin >/dev/null 2>&1 "
+                "curl -fsSL --retry 5 --retry-delay 3 https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin >/dev/null 2>&1 "
                 "&& agy --version",
                 env=self._env_for_install(),
                 timeout_sec=600,
@@ -190,7 +194,7 @@ class _BenchAgent(BaseInstalledAgent):
             "find . -mindepth 2 -name .git -prune -print | sed -e 's|^[.]/|/|' -e 's|/[.]git$|/|' >> .git/info/exclude; "
             "cd "
             f"{shlex.quote(self._workdir)} && git add -A && "
-            "(git diff --cached --quiet || git commit -q -m 'bench baseline') && "
+            "git commit -q --allow-empty -m 'bench baseline' && "
             f"git rev-parse HEAD > {self.environment_logs_dir.as_posix()}/baseline.sha",
         )
 
@@ -385,7 +389,9 @@ class DirectClaudeAgent(_BenchAgent):
         if parsed is None:
             infra, reason = c.classify_infra(out, self._read("claude.json.stderr"))
         elif parsed["is_error"] or exit_code not in (0, None):
-            infra, reason = c.classify_infra(self._read("claude.json.stderr"))
+            infra, reason = c.classify_api_status(parsed.get("api_error_status"))
+            if not infra:
+                infra, reason = c.classify_infra(self._read("claude.json.stderr"))
         if parsed:
             context.cost_usd = parsed["cost_usd"]
             context.n_input_tokens = parsed["n_input_tokens"]

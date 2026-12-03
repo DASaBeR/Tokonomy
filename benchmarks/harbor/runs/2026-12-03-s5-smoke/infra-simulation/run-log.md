@@ -1,0 +1,4 @@
+- 2026-12-03 01:44:35Z start: 1 trials, seed 20261202, pause 1s, order: roombook:back-to-back/direct/r1
+- 2026-12-03 01:44:35Z trial 1/1 start: roombook:back-to-back direct r1
+- 2026-12-03 01:45:45Z trial 1/1 done: reward=0.0 cost=0.0 seconds=70 infra=False (None)
+- 2026-12-03 01:45:45Z finished

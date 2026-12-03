@@ -1,0 +1,2 @@
+{"task": "tb:polyglot-c-py", "arm": "solo", "repeat": 1, "job": "tb-polyglot-c-py-solo-r1", "seconds": 356, "harbor_exit": 0, "reward": 1.0, "cost_usd": 0.471114, "infra": false, "infra_reason": null, "exception": null, "arm_json": true}
+{"task": "roombook:back-to-back", "arm": "solo", "repeat": 1, "job": "ro-back-to-back-solo-r1", "seconds": 276, "harbor_exit": 0, "reward": 1.0, "cost_usd": 0.749398, "infra": false, "infra_reason": null, "exception": null, "arm_json": true}

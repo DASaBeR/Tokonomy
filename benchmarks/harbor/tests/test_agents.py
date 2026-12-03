@@ -100,6 +100,28 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(arm["infra"])
         self.assertEqual(arm["models"]["strong"], "claude-opus-5-5")
 
+    def test_direct_login_failure_is_infra_from_the_structured_status(self):
+        # real shape from the infra simulation: HTTP 401 in api_error_status, text in "result"
+        agent, d = self.make(a.DirectClaudeAgent)
+        (d / "claude.json").write_text(json.dumps({
+            "is_error": True, "api_error_status": 401, "total_cost_usd": 0, "usage": {},
+            "result": "Failed to authenticate. API Error: 401 Invalid bearer token"}))
+        (d / "exit_code.txt").write_text("1\n")
+        agent.populate_context_post_run(AgentContext())
+        arm = json.loads((d / "arm.json").read_text())
+        self.assertTrue(arm["infra"])
+        self.assertIn("login", arm["infra_reason"])
+
+    def test_direct_task_failure_text_is_not_infra(self):
+        # a model that says "429" or "proxy" in its answer, with no API error status, is a task failure
+        agent, d = self.make(a.DirectClaudeAgent)
+        (d / "claude.json").write_text(json.dumps({
+            "is_error": False, "api_error_status": None, "total_cost_usd": 0.2, "usage": {"output_tokens": 429},
+            "result": "I could not fix the proxy handling; rate limit logic untouched (429)"}))
+        (d / "exit_code.txt").write_text("0\n")
+        agent.populate_context_post_run(AgentContext())
+        self.assertFalse(json.loads((d / "arm.json").read_text())["infra"])
+
     def test_cheap_alone_prices_tokens_and_flags_wrong_model(self):
         agent, d = self.make(a.CheapAloneAgent)
         lines = [

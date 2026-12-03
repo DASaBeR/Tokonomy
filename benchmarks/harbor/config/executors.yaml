@@ -14,6 +14,8 @@ executors:
     model_args: ["--model", "{model}"]
     effort_args: ["--effort", "{effort}"]
     brief_file: CLAUDE.md
+    permissions:
+      allow_all_commands: __ALLOW_ALL__   # open shell: also skips the per-unit shell approval that stops a non-interactive run
     version_cmd: ["claude", "--version"]
     tested_version: "2.1.316"
     usage_format: claude-json
@@ -27,7 +29,7 @@ executors:
       proxy_routable: false
 
   antigravity:
-    cmd: ["/opt/p8/with-keyring.sh", "agy", "-p", "{prompt}", "--output-format", "stream-json", "--settings", "{settings_file}"__AGY_PERMISSION_FLAGS__]
+    cmd: ["/opt/p8/with-keyring.sh", "agy", "-p", "{prompt}", "--output-format", "stream-json", "--settings", "{settings_file}"__AGY_SANDBOX_FLAG__]
     model_args: ["--model", "{model}"]
     brief_file: AGENTS.md
     version_cmd: ["agy", "--version"]
@@ -36,6 +38,7 @@ executors:
     verify_model: true
     permissions:
       commands: []
+      allow_all_commands: __ALLOW_ALL__
       allow_gate_commands: true
       scope_files_to_worktree: true
       deny_temp_writes: false     # the workspace is inside the container's temp-free workdir; nothing to protect here

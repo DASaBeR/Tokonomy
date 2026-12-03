@@ -1,0 +1,22 @@
+- 2026-12-03 00:32:18Z start: 10 trials, seed 20261202, pause 60s, order: roombook:back-to-back/direct/r1, tb:polyglot-c-py/supervise/r1, tb:polyglot-c-py/cheap-alone/r1, tb:polyglot-c-py/review/r1, tb:polyglot-c-py/direct/r1, roombook:back-to-back/review/r1, tb:polyglot-c-py/solo/r1, roombook:back-to-back/solo/r1, roombook:back-to-back/cheap-alone/r1, roombook:back-to-back/supervise/r1
+- 2026-12-03 00:32:19Z trial 1/10 start: roombook:back-to-back direct r1
+- 2026-12-03 00:33:57Z trial 1/10 done: reward=1.0 cost=0.28995279999999996 seconds=98 infra=False (None)
+- 2026-12-03 00:34:57Z trial 2/10 start: tb:polyglot-c-py supervise r1
+- 2026-12-03 00:42:13Z trial 2/10 done: reward=0.0 cost=0.54884 seconds=436 infra=False (None)
+- 2026-12-03 00:43:13Z trial 3/10 start: tb:polyglot-c-py cheap-alone r1
+- 2026-12-03 00:46:45Z trial 3/10 done: reward=1.0 cost=0.0395562 seconds=211 infra=False (None)
+- 2026-12-03 00:47:45Z trial 4/10 start: tb:polyglot-c-py review r1
+- 2026-12-03 00:54:23Z trial 4/10 done: reward=0.0 cost=0.484017 seconds=398 infra=False (None)
+- 2026-12-03 00:55:24Z trial 5/10 start: tb:polyglot-c-py direct r1
+- 2026-12-03 00:58:22Z trial 5/10 done: reward=1.0 cost=0.1268144 seconds=179 infra=False (None)
+- 2026-12-03 00:59:23Z trial 6/10 start: roombook:back-to-back review r1
+- 2026-12-03 01:04:55Z trial 6/10 done: reward=1.0 cost=0.791298 seconds=333 infra=False (None)
+- 2026-12-03 01:05:56Z trial 7/10 start: tb:polyglot-c-py solo r1
+- 2026-12-03 01:14:24Z trial 7/10 done: reward=0.0 cost=0.404517 seconds=509 infra=False (None)
+- 2026-12-03 01:15:25Z trial 8/10 start: roombook:back-to-back solo r1
+- 2026-12-03 01:19:51Z trial 8/10 done: reward=0.0 cost=0.600422 seconds=266 infra=False (None)
+- 2026-12-03 01:20:52Z trial 9/10 start: roombook:back-to-back cheap-alone r1
+- 2026-12-03 01:23:42Z trial 9/10 done: reward=1.0 cost=0.034835925000000004 seconds=171 infra=False (None)
+- 2026-12-03 01:24:43Z trial 10/10 start: roombook:back-to-back supervise r1
+- 2026-12-03 01:30:36Z trial 10/10 done: reward=1.0 cost=0.806887 seconds=353 infra=False (None)
+- 2026-12-03 01:30:36Z finished

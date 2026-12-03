@@ -1,0 +1,1 @@
+{"task": "roombook:back-to-back", "arm": "direct", "repeat": 1, "job": "ro-back-to-back-direct-r1", "seconds": 70, "harbor_exit": 0, "reward": 0.0, "cost_usd": 0.0, "infra": false, "infra_reason": null, "exception": null, "arm_json": true}
